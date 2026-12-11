@@ -4,3 +4,6 @@ dist/
 # Claude Code's per-machine state.
 .claude/settings.local.json
 .claude/worktrees/
+
+# Python bytecode from running linux/snotify-app in a checkout.
+__pycache__/

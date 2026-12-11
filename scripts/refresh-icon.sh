@@ -53,7 +53,7 @@ done
 
 # 4. the daemons that hold the old icon; each comes back on its own
 for p in iconservicesagent usernoted NotificationCenter Dock; do
-  killall "$p" 2>/dev/null && printf 'restarted %s\n' "$p" || true
+  if killall "$p" 2>/dev/null; then printf 'restarted %s\n' "$p"; fi
 done
 sleep 2
 

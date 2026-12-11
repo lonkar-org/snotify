@@ -1,0 +1,3230 @@
+#!/usr/bin/env python3
+# snotify-app - Snotify on Linux: what bin/snotify execs when it finds this
+# beside it. One Python file on GTK 4, libadwaita and gtk4-layer-shell, with the
+# same command line as Snotify.app on macOS and the same history files, and its
+# own banners: a stack of cards in a corner of the screen, drawn here rather
+# than by the panel, so they look the same under labwc, sway or KDE.
+#
+# Usage: the same as Snotify.app; --help prints it. Added by this build:
+#        snotify-app --daemon             draws the banners and takes the clicks;
+#                                         started by the first post, through D-Bus
+#                                         activation once scripts/snotify-linux.sh
+#                                         install wrote the service file, else by
+#                                         the client itself
+#        snotify-app --quit               stop the daemon; the next post starts it
+#        snotify-app --ping               print the running daemon's state dir, or exit 1
+#        snotify-app --preview OUT.png    three sample banners rendered to a PNG
+#        snotify-app --app-icon OUT.png   the app icon, for the desktop entry
+#
+# Needs python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-gtk4layershell-1.0 and
+# libgtk4-layer-shell0 (Debian 13 and Ubuntu 24.04 have them; the gir package
+# does not pull the library in) and a Wayland compositor that speaks
+# wlr-layer-shell: labwc, sway, Hyprland, river, wayfire, KDE. GNOME's Mutter
+# does not, and X11 cannot, and there the post goes to notify-send instead,
+# with the title and body, so a script never notices.
+#
+# Posting: the entry is written to the history first, then handed to the
+# daemon over the session bus (org.lonkar.snotify, Post(path, PATH, cwd)). The
+# daemon draws the card, plays the sound, records what happens to it (clicked,
+# info opened, dismissed) in the same file, runs the click command with the
+# caller's PATH and directory, and opens the Info text in a window of its own.
+# The history window is the daemon's too. The Nerd Font glyph comes from
+# Resources/nerd-fonts, loaded into this process's font map, so nothing is
+# installed under ~/.fonts.
+#
+# The session bus and the Wayland socket are found under XDG_RUNTIME_DIR when
+# the environment lacks them, which is the case over ssh and under D-Bus
+# activation, so `ssh pi snotify --title hi` shows on the Pi's screen.
+
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, date, timedelta
+
+USAGE = """usage: snotify --title TITLE [--body BODY] [--subtitle TEXT] [--sound NAME|default]
+              [--group KEY] [--on-click 'shell command']
+              [--info-file PATH.md | --info-md 'markdown']
+              [--from LABEL] [--icon GLYPH] [--color COLOR] [--meta KEY=VALUE]...
+       snotify history [QUERY...] [--since 7d|2026-10-01] [--limit N] [--json | --paths]
+       snotify show [QUERY...] [--snapshot OUT.png] [--dark]
+                                           open the history window; --snapshot writes it to a PNG and exits,
+                                           --dark in dark mode
+       snotify config [KEY [VALUE]]         retention: DAYS|forever; duration: SECONDS; position: CORNER;
+                                           banners: auto|snotify|desktop; menubar: on|off
+       snotify icons [QUERY] [--png OUT.png [--color COLOR]]
+                                           search the glyph names; --png renders the first match
+       snotify --show-info PATH.md [--title TITLE] [--snapshot OUT.png]
+
+  --from    who is sending, as the history and the window show it
+  --icon    a Nerd Fonts name (fa-rocket, md-robot), U+F135 for a codepoint, or
+            one character; shown on the banner. sf:NAME is accepted for scripts
+            shared with macOS and shows the sender's initial here
+  --color   red orange yellow green mint teal cyan blue indigo purple pink
+            brown gray, or #rrggbb; the icon's colour
+  --meta    anything else worth keeping with the entry, repeatable
+"""
+
+BUS_NAME = "org.lonkar.snotify"
+OBJECT_PATH = "/org/lonkar/snotify"
+INTERFACE = "org.lonkar.snotify.Daemon"
+INTROSPECTION = """
+<node>
+  <interface name="org.lonkar.snotify.Daemon">
+    <method name="Post">
+      <arg type="s" name="path" direction="in"/>
+      <arg type="s" name="env_path" direction="in"/>
+      <arg type="s" name="cwd" direction="in"/>
+      <arg type="s" name="status" direction="out"/>
+    </method>
+    <method name="Show"><arg type="s" name="query" direction="in"/></method>
+    <method name="Info"><arg type="s" name="path" direction="in"/></method>
+    <method name="Ping"><arg type="s" name="state_dir" direction="out"/></method>
+    <method name="Status"><arg type="a{ss}" name="status" direction="out"/></method>
+    <method name="Reload"/>
+    <method name="Quit"/>
+  </interface>
+</node>
+"""
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "snotify")
+HISTORY_DIR = os.path.join(STATE_DIR, "history")
+CONFIG_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "snotify", "config")
+HERE = os.path.dirname(os.path.realpath(__file__))
+RESOURCES = next((d for d in (os.path.join(HERE, "nerd-fonts"), os.path.join(HERE, "..", "Resources", "nerd-fonts"))
+                  if os.path.isdir(d)), None)
+FONT_FAMILY = "Symbols Nerd Font Mono"
+
+
+def fail(message, code=1):
+    sys.stderr.write("Snotify: " + message + "\n")
+    sys.exit(code)
+
+
+# MARK: - Settings
+
+DEFAULTS = {"retention": "90", "duration": "8", "position": "top-right", "banners": "auto", "menubar": "off"}
+POSITIONS = ("top-right", "top-left", "bottom-right", "bottom-left", "top-center")
+BANNERS = ("auto", "snotify", "desktop")
+
+
+def config_read():
+    out = dict(DEFAULTS)
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def config_get(key):
+    if key not in DEFAULTS:
+        return None
+    v = config_read()[key]
+    if key == "retention" and v == "0":
+        return "forever"
+    return v
+
+
+def config_set(key, value):
+    """Returns an error message, or None when set."""
+    if key not in DEFAULTS:
+        return "unknown setting %s; the settings are %s" % (key, ", ".join(DEFAULTS))
+    if key == "retention":
+        if value == "forever":
+            value = "0"
+        elif not value.isdigit():
+            return "retention wants a number of days, or forever"
+    elif key == "duration":
+        try:
+            if float(value) <= 0:
+                raise ValueError
+        except ValueError:
+            return "duration wants seconds, like 8"
+    elif key == "position" and value not in POSITIONS:
+        return "position is one of " + ", ".join(POSITIONS)
+    elif key == "banners" and value not in BANNERS:
+        return "banners is one of " + ", ".join(BANNERS)
+    elif key == "menubar":
+        on = {"on": True, "yes": True, "true": True, "1": True, "off": False, "no": False, "false": False, "0": False}
+        if value.lower() not in on:
+            return "menubar is on or off"
+        value = "on" if on[value.lower()] else "off"
+    cfg = config_read()
+    cfg[key] = value
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        f.write("# snotify settings; `snotify config` reads and writes them\n")
+        for k in DEFAULTS:
+            f.write("%s=%s\n" % (k, cfg[k]))
+    return None
+
+
+def retention_days():
+    try:
+        return int(config_read()["retention"])
+    except ValueError:
+        return 90
+
+
+# MARK: - History
+
+class Entry:
+    """One Markdown file under the history: frontmatter one level deep, every
+    value a double-quoted string, dotted keys for the grouped fields
+    (sender.cwd, outcome.clicked), then the Info Markdown as the body. The
+    format is History.swift's, byte for byte, so either app reads the other's."""
+
+    def __init__(self, path, fields=None, body=""):
+        self.path = path
+        self.fields = list(fields or [])
+        self.body = body
+
+    def get(self, key, default=None):
+        for k, v in self.fields:
+            if k == key:
+                return v
+        return default
+
+    def set(self, key, value):
+        for i, (k, _) in enumerate(self.fields):
+            if k == key:
+                self.fields[i] = (key, value)
+                return
+        self.fields.append((key, value))
+
+    @property
+    def id(self):
+        return self.get("id", "")
+
+    @property
+    def title(self):
+        return self.get("title", "")
+
+    @property
+    def name(self):
+        return os.path.basename(self.path)
+
+    @property
+    def sender(self):
+        return self.get("from") or self.get("sender.process") or ""
+
+    @property
+    def time(self):
+        t = self.get("time")
+        if not t:
+            return None
+        try:
+            return datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone()
+        except ValueError:
+            return None
+
+    @property
+    def day(self):
+        t = self.time
+        return t.date() if t else None
+
+    @property
+    def failed(self):
+        return self.get("status", "").startswith("failed")
+
+    ACKNOWLEDGED = ("outcome.clicked", "outcome.info_opened", "outcome.dismissed", "outcome.cleared")
+
+    @property
+    def is_open(self):
+        """Posted and nothing done to it since: not clicked, Info not opened,
+        not dismissed, not cleared. Expiry is not an acknowledgement."""
+        return not self.failed and not any(self.get(k) for k in self.ACKNOWLEDGED)
+
+    @staticmethod
+    def now_iso():
+        return datetime.now().astimezone().isoformat(timespec="seconds")
+
+    @staticmethod
+    def new_path(when=None):
+        when = when or datetime.now()
+        stamp = when.strftime("%Y-%m-%dT%H-%M-%S") + ".%03d" % (when.microsecond // 1000)
+        return os.path.join(HISTORY_DIR, "%s-%06x.md" % (stamp, random.randrange(0x1000000)))
+
+    @staticmethod
+    def quote(s):
+        out = '"'
+        for ch in s:
+            if ch == "\\":
+                out += "\\\\"
+            elif ch == '"':
+                out += '\\"'
+            elif ch == "\n":
+                out += "\\n"
+            elif ch == "\t":
+                out += "\\t"
+            elif ch == "\r":
+                continue
+            else:
+                out += ch
+        return out + '"'
+
+    @staticmethod
+    def unquote(s):
+        if not (len(s) >= 2 and s.startswith('"') and s.endswith('"')):
+            return s
+        out, escaped = "", False
+        for ch in s[1:-1]:
+            if escaped:
+                out += {"n": "\n", "t": "\t"}.get(ch, ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            else:
+                out += ch
+        return out
+
+    def render(self):
+        out = "---\n"
+        emitted = set()
+        for key, value in self.fields:
+            if "." in key:
+                prefix = key.split(".", 1)[0]
+                if prefix in emitted:
+                    continue
+                emitted.add(prefix)
+                out += prefix + ":\n"
+                for k, v in self.fields:
+                    if k.startswith(prefix + "."):
+                        out += "  " + k[len(prefix) + 1:] + ": " + self.quote(v) + "\n"
+            else:
+                out += key + ": " + self.quote(value) + "\n"
+        out += "---\n"
+        if self.body:
+            out += "\n" + self.body
+            if not self.body.endswith("\n"):
+                out += "\n"
+        return out
+
+    @classmethod
+    def parse(cls, text, path):
+        lines = text.split("\n")
+        if not lines or lines[0] != "---":
+            return None
+        fields, prefix, i = [], "", 1
+
+        def split(line):
+            if ": " in line:
+                k, v = line.split(": ", 1)
+                return k, v
+            if line.endswith(":"):
+                return line[:-1], ""
+            return line, ""
+
+        while i < len(lines) and lines[i] != "---":
+            line = lines[i]
+            i += 1
+            if line.startswith("  "):
+                k, v = split(line[2:])
+                fields.append((prefix + "." + k, cls.unquote(v)))
+            else:
+                k, v = split(line)
+                if v == "":
+                    prefix = k
+                else:
+                    fields.append((k, cls.unquote(v)))
+        if i >= len(lines):
+            return None
+        rest = lines[i + 1:]
+        if rest and rest[0] == "":
+            rest = rest[1:]
+        return cls(path, fields, "\n".join(rest))
+
+    @classmethod
+    def load(cls, path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return cls.parse(f.read(), path)
+        except OSError:
+            return None
+
+    @classmethod
+    def all(cls):
+        """Every entry, newest first."""
+        try:
+            names = sorted((n for n in os.listdir(HISTORY_DIR) if n.endswith(".md")), reverse=True)
+        except OSError:
+            return []
+        return [e for e in (cls.load(os.path.join(HISTORY_DIR, n)) for n in names) if e]
+
+    def write(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(self.render())
+            os.replace(tmp, self.path)
+        except OSError as e:
+            sys.stderr.write("Snotify: cannot write %s: %s\n" % (self.path, e))
+
+    @staticmethod
+    def prune(days):
+        """Drop entries older than `days`; 0 keeps everything. Compares the
+        name's timestamp, since appending an outcome changes the mtime."""
+        if days <= 0:
+            return
+        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%dT%H-%M-%S.000")
+        try:
+            names = os.listdir(HISTORY_DIR)
+        except OSError:
+            return
+        for n in names:
+            if n.endswith(".md") and n < cutoff:
+                try:
+                    os.remove(os.path.join(HISTORY_DIR, n))
+                except OSError:
+                    pass
+
+    @property
+    def search_text(self):
+        return "\n".join(k + ": " + v for k, v in self.fields + [("", self.body)]).lower()
+
+    def matches(self, query):
+        """Every word must match somewhere; `key:text` matches one field, where
+        the key is the full dotted key or its last part (process:bash)."""
+        words = query.lower().split()
+        if not words:
+            return True
+        text = self.search_text
+        for w in words:
+            if ":" in w and not w.startswith(":") and not w.endswith(":"):
+                k, v = w.split(":", 1)
+                keyed = [val for key, val in self.fields if key == k or key.endswith("." + k)]
+                if keyed:
+                    if not any(v in val.lower() for val in keyed):
+                        return False
+                    continue
+            if w not in text:
+                return False
+        return True
+
+    @staticmethod
+    def since(spec):
+        """7d, 36h, 90m, or a date 2026-10-01."""
+        unit = spec[-1:]
+        try:
+            n = float(spec[:-1])
+            seconds = {"d": 86400, "h": 3600, "m": 60}.get(unit)
+            if seconds:
+                return datetime.now().astimezone() - timedelta(seconds=n * seconds)
+        except ValueError:
+            pass
+        try:
+            return datetime.strptime(spec, "%Y-%m-%d").astimezone()
+        except ValueError:
+            return None
+
+    @property
+    def json(self):
+        d = {"path": self.path, "body": self.body}
+        d.update(self.fields)
+        return d
+
+    @property
+    def markdown(self):
+        md = "# " + (self.title or self.name) + "\n\n"
+        if self.get("subtitle"):
+            md += "**" + self.get("subtitle") + "**\n\n"
+        if self.get("body"):
+            md += self.get("body") + "\n\n"
+        md += "| | |\n|---|---|\n"
+        for k, v in self.fields:
+            if k in ("title", "subtitle", "body") or not v:
+                continue
+            md += "| %s | %s |\n" % (k, v.replace("|", "\\|").replace("\n", " "))
+        if self.body:
+            md += "\n---\n\n" + self.body
+        return md
+
+
+# MARK: - Who sent it
+
+INTERPRETERS = {"bash", "sh", "zsh", "dash", "fish", "env", "python", "python3", "ruby", "perl", "node"}
+
+
+def proc_argv(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def proc_stat(pid):
+    """(comm, ppid) from /proc/PID/stat; the comm may hold spaces and parens."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as f:
+            s = f.read()
+        comm = s[s.index("(") + 1:s.rindex(")")]
+        rest = s[s.rindex(")") + 2:].split()
+        return comm, int(rest[1])
+    except (OSError, ValueError, IndexError):
+        return None, 0
+
+
+def proc_name(pid, comm):
+    """bash running a script is the script, not bash."""
+    args = proc_argv(pid)
+    base = os.path.basename(args[0]) if args else (comm or "")
+    if base in INTERPRETERS:
+        skip = False
+        for a in args[1:]:
+            if skip:
+                skip = False
+                continue
+            if a in ("-c", "-e", "-o"):
+                skip = True
+                continue
+            if a.startswith("-"):
+                continue
+            if " " in a or "\n" in a:
+                break
+            if os.path.basename(a) in INTERPRETERS:
+                continue
+            return os.path.basename(a)
+    return base or comm or ""
+
+
+def sender_fields():
+    out = []
+    env = os.environ
+    parent = os.getppid()
+    comm, ppid = proc_stat(parent)
+    if comm is not None:
+        out.append(("sender.process", proc_name(parent, comm)))
+        out.append(("sender.pid", str(parent)))
+        args = proc_argv(parent)
+        if args:
+            command = " ".join(args)
+            if len(command) > 400:
+                command = command[:400] + " …"
+            out.append(("sender.command", command))
+        chain, pid, c, pp = [], parent, comm, ppid
+        while c is not None and pid > 0 and len(chain) < 12:
+            chain.append("%s(%d)" % (proc_name(pid, c) if not chain else c, pid))
+            if pp <= 0 or pp == pid:
+                break
+            pid = pp
+            c, pp = proc_stat(pid)
+        out.append(("sender.ancestry", " < ".join(chain)))
+        try:
+            out.append(("sender.cwd", os.readlink("/proc/%d/cwd" % parent)))
+        except OSError:
+            if env.get("PWD"):
+                out.append(("sender.cwd", env["PWD"]))
+        tty = None
+        try:
+            tty = os.ttyname(0)
+        except OSError:
+            try:
+                t = os.readlink("/proc/%d/fd/0" % parent)
+                if t.startswith("/dev/pts/") or t.startswith("/dev/tty"):
+                    tty = t
+            except OSError:
+                pass
+        if tty:
+            out.append(("sender.tty", tty))
+    elif env.get("PWD"):
+        out.append(("sender.cwd", env["PWD"]))
+    out.append(("sender.user", env.get("USER") or env.get("LOGNAME") or str(os.getuid())))
+    out.append(("sender.host", socket.gethostname()))
+    # systemd names a unit's processes in INVOCATION_ID; the unit itself is
+    # not in the environment, the invocation id still ties a post to its run.
+    if env.get("INVOCATION_ID"):
+        out.append(("sender.systemd", env["INVOCATION_ID"]))
+    for key, var in (("terminal.program", "TERM_PROGRAM"), ("terminal.version", "TERM_PROGRAM_VERSION"),
+                     ("terminal.tmux_pane", "TMUX_PANE"), ("terminal.tmux", "TMUX"), ("terminal.ssh", "SSH_CONNECTION")):
+        if env.get(var):
+            out.append((key, env[var]))
+    return out
+
+
+# MARK: - Glyphs and colours
+
+class Glyphs:
+    _index = None
+
+    @classmethod
+    def index(cls):
+        if cls._index is None:
+            cls._index = {}
+            if RESOURCES:
+                try:
+                    with open(os.path.join(RESOURCES, "glyphnames.json"), encoding="utf-8") as f:
+                        raw = json.load(f)
+                    for k, v in raw.items():
+                        if k == "METADATA":
+                            continue
+                        cls._index[k] = v if isinstance(v, str) else v.get("code", "")
+                except (OSError, ValueError):
+                    pass
+        return cls._index
+
+    @classmethod
+    def font_file(cls):
+        if not RESOURCES:
+            return None
+        p = os.path.join(RESOURCES, "SymbolsNerdFontMono-Regular.ttf")
+        return p if os.path.isfile(p) else None
+
+    @classmethod
+    def character(cls, name):
+        n = name.lower()
+        if n.startswith("nf-"):
+            n = n[3:]
+        hexcode = cls.index().get(n)
+        if not hexcode:
+            return None
+        try:
+            return chr(int(hexcode, 16))
+        except ValueError:
+            return None
+
+    @classmethod
+    def search(cls, query, limit=60):
+        q = query.lower()
+        names = sorted(n for n in cls.index() if not q or q in n)[:limit]
+        return [(n, cls.character(n), cls.index()[n]) for n in names if cls.character(n)]
+
+
+NAMED_COLORS = {
+    "red": "#ff3b30", "orange": "#ff9500", "yellow": "#ffcc00", "green": "#34c759",
+    "mint": "#00c7be", "teal": "#30b0c7", "cyan": "#32ade6", "blue": "#007aff",
+    "indigo": "#5856d6", "purple": "#af52de", "pink": "#ff2d55", "brown": "#a2845e",
+    "gray": "#8e8e93", "grey": "#8e8e93", "white": "#ffffff", "black": "#000000",
+}
+
+
+def parse_color(s):
+    """#rrggbb, #rgb, rrggbb or a name, as #rrggbb; None when it is none of them."""
+    if s.lower() in NAMED_COLORS:
+        return NAMED_COLORS[s.lower()]
+    h = s[1:] if s.startswith("#") else s
+    if len(h) == 3:
+        h = "".join(c + c for c in h)
+    if len(h) == 6 and all(c in "0123456789abcdefABCDEF" for c in h):
+        return "#" + h.lower()
+    return None
+
+
+class IconSpec:
+    """kind is nerd (a glyph of the font), text (any character or two) or
+    symbol (sf:NAME, accepted and shown as the sender's initial)."""
+
+    def __init__(self, spec):
+        self.spec = spec
+        self.kind = None
+        self.char = None
+        if spec.startswith("sf:"):
+            self.kind = "symbol"
+            return
+        low = spec.lower()
+        if low.startswith(("u+", "0x")):
+            try:
+                self.char = chr(int(low[2:], 16))
+                self.kind = "nerd"
+                return
+            except ValueError:
+                pass
+        c = Glyphs.character(spec)
+        if c:
+            self.kind, self.char = "nerd", c
+        elif len(spec) <= 2 and " " not in spec:
+            self.kind, self.char = "text", spec
+
+    @property
+    def valid(self):
+        return self.kind is not None
+
+
+def entry_icon(e):
+    """(glyph or None, kind, colour) for the badge; the initial when no glyph."""
+    spec = IconSpec(e.get("icon", "")) if e.get("icon") else None
+    color = parse_color(e.get("color", "")) if e.get("color") else None
+    if spec and spec.valid and spec.char:
+        return spec.char, spec.kind, color or "#8e8e93"
+    initial = (e.sender or e.title or "?").strip()[:1].upper()
+    return initial, "initial", color or "#8e8e93"
+
+
+# MARK: - Markdown to Pango markup
+
+def _esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _inline(text):
+    out = []
+    for p in re.split(r"(`[^`]+`)", text):
+        if len(p) > 1 and p.startswith("`") and p.endswith("`"):
+            out.append("<tt>" + p[1:-1] + "</tt>")
+            continue
+        p = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", p)
+        p = re.sub(r"__(.+?)__", r"<b>\1</b>", p)
+        p = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?!\w)", r"<i>\1</i>", p)
+        p = re.sub(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", r"<i>\1</i>", p)
+        p = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", r'<a href="\2">\1</a>', p)
+        p = re.sub(r'(?<![">])\b(https?://[^\s<]+)', r'<a href="\1">\1</a>', p)
+        out.append(p)
+    return "".join(out)
+
+
+def pango_markup(md):
+    """A small Markdown: headings, paragraphs, bullet and numbered lists, fenced
+    code, inline code, bold, italic, links, block quotes, tables and rules."""
+    lines = md.replace("\r", "").split("\n")
+    blocks, para, i = [], [], 0
+
+    def flush():
+        if para:
+            blocks.append(_inline(_esc(" ".join(para))))
+            para.clear()
+
+    while i < len(lines):
+        s = lines[i].strip()
+        if s.startswith("```"):
+            flush()
+            j, code = i + 1, []
+            while j < len(lines) and not lines[j].strip().startswith("```"):
+                code.append(lines[j])
+                j += 1
+            blocks.append("<tt>" + _esc("\n".join(code)) + "</tt>")
+            i = j + 1
+            continue
+        if not s:
+            flush()
+            i += 1
+            continue
+        m = re.match(r"(#{1,6})\s+(.*)", s)
+        if m:
+            flush()
+            size = {1: "x-large", 2: "large"}.get(len(m.group(1)), "medium")
+            blocks.append('<span size="%s" weight="bold">%s</span>' % (size, _inline(_esc(m.group(2)))))
+            i += 1
+            continue
+        if re.match(r"^(-{3,}|\*{3,}|_{3,})$", s):
+            flush()
+            blocks.append('<span alpha="35%">' + "─" * 32 + "</span>")
+            i += 1
+            continue
+        if s.startswith("|"):
+            flush()
+            rows = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if not all(re.match(r"^:?-+:?$", c) for c in cells):
+                    rows.append(cells)
+                i += 1
+            if rows:
+                n = max(len(r) for r in rows)
+                widths = [max(len(r[k]) if k < len(r) else 0 for r in rows) for k in range(n)]
+                text = "\n".join("  ".join((r[k] if k < len(r) else "").ljust(widths[k]) for k in range(n)).rstrip()
+                                 for r in rows)
+                blocks.append("<tt>" + _inline(_esc(text)) + "</tt>")
+            continue
+        if re.match(r"^([-*+]|\d+[.)])\s+", s):
+            flush()
+            items = []
+            while i < len(lines):
+                mm = re.match(r"^\s*([-*+]|\d+[.)])\s+(.*)", lines[i])
+                if mm:
+                    items.append([mm.group(1), mm.group(2)])
+                elif items and lines[i].startswith("  ") and lines[i].strip():
+                    items[-1][1] += " " + lines[i].strip()
+                else:
+                    break
+                i += 1
+            blocks.append("\n".join(("   •  " if b in "-*+" else "   %s " % b) + _inline(_esc(t)) for b, t in items))
+            continue
+        if s.startswith(">"):
+            flush()
+            q = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                q.append(lines[i].strip()[1:].strip())
+                i += 1
+            blocks.append('<span alpha="70%"><i>' + _inline(_esc(" ".join(q))) + "</i></span>")
+            continue
+        para.append(s)
+        i += 1
+    flush()
+    return "\n\n".join(blocks)
+
+
+# MARK: - Options
+
+class Options:
+    def __init__(self):
+        self.mode = "launched"
+        self.title = ""
+        self.body = ""
+        self.subtitle = None
+        self.sound = None
+        self.group = None
+        self.on_click = None
+        self.info_file = None
+        self.info_md = None
+        self.show_info = None
+        self.snapshot = None
+        self.sender = None
+        self.icon = None
+        self.color = None
+        self.meta = []
+        self.query = []
+        self.since = None
+        self.limit = 20
+        self.json = False
+        self.paths = False
+        self.config_key = None
+        self.config_value = None
+        self.png = None
+        self.dark = False
+        self.out = None
+
+
+def parse(args):
+    o = Options()
+    args = list(args)
+    if not args:
+        return o
+    modes = {"history": "history", "show": "show", "config": "config", "icons": "icons",
+             "--daemon": "daemon", "--quit": "quit", "--ping": "ping", "--preview": "preview", "--app-icon": "app-icon"}
+    if args[0] in modes:
+        o.mode = modes[args[0]]
+        args.pop(0)
+    else:
+        o.mode = "post"
+    i = 0
+
+    def value(flag):
+        nonlocal i
+        i += 1
+        if i >= len(args):
+            fail("%s needs a value\n%s" % (flag, USAGE), 2)
+        return args[i]
+
+    while i < len(args):
+        a = args[i]
+        if a == "--title":
+            o.title = value(a)
+        elif a == "--body":
+            o.body = value(a)
+        elif a == "--subtitle":
+            o.subtitle = value(a)
+        elif a == "--sound":
+            o.sound = value(a)
+        elif a == "--group":
+            o.group = value(a)
+        elif a == "--on-click":
+            o.on_click = value(a)
+        elif a == "--info-file":
+            o.info_file = value(a)
+        elif a == "--info-md":
+            o.info_md = value(a)
+        elif a == "--show-info":
+            o.show_info = value(a)
+            o.mode = "show-info"
+        elif a == "--snapshot":
+            o.snapshot = value(a)
+        elif a == "--from":
+            o.sender = value(a)
+        elif a == "--icon":
+            o.icon = value(a)
+        elif a == "--color":
+            o.color = value(a)
+        elif a == "--meta":
+            kv = value(a)
+            if "=" not in kv or kv.startswith("="):
+                fail("--meta wants KEY=VALUE, not " + kv, 2)
+            o.meta.append(tuple(kv.split("=", 1)))
+        elif a == "--since":
+            o.since = value(a)
+        elif a == "--limit":
+            v = value(a)
+            if not v.isdigit():
+                fail("--limit wants a number", 2)
+            o.limit = int(v)
+        elif a == "--json":
+            o.json = True
+        elif a == "--paths":
+            o.paths = True
+        elif a == "--png":
+            o.png = value(a)
+        elif a == "--dark":
+            o.dark = True
+        elif a in ("-h", "--help"):
+            print(USAGE, end="")
+            sys.exit(0)
+        elif a.startswith("-"):
+            fail("unknown argument %s\n%s" % (a, USAGE), 2)
+        elif o.mode == "config":
+            if o.config_key is None:
+                o.config_key = a
+            elif o.config_value is None:
+                o.config_value = a
+            else:
+                fail("config takes a key and a value, nothing more", 2)
+        elif o.mode in ("history", "show", "icons"):
+            o.query.append(a)
+        elif o.mode in ("preview", "app-icon") and o.out is None:
+            o.out = a
+        else:
+            fail("unexpected argument %s\n%s" % (a, USAGE), 2)
+        i += 1
+    if o.mode == "post" and not o.title:
+        fail("--title is required\n" + USAGE, 2)
+    if o.color is not None and parse_color(o.color) is None:
+        fail("--color %s is not a colour name or #rrggbb" % o.color, 2)
+    if o.icon is not None and not IconSpec(o.icon).valid:
+        fail("--icon %s is not a glyph name, U+XXXX or one character; `snotify icons QUERY` searches the names" % o.icon, 2)
+    if o.mode in ("preview", "app-icon") and not o.out:
+        fail("%s wants an output file" % ("--preview" if o.mode == "preview" else "--app-icon"), 2)
+    return o
+
+
+# MARK: - The environment over ssh and under activation
+
+def ensure_session_env():
+    """The session bus and the Wayland socket, from XDG_RUNTIME_DIR when the
+    environment lacks them: over ssh, and under D-Bus activation."""
+    rt = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS") and os.path.exists(os.path.join(rt, "bus")):
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + os.path.join(rt, "bus")
+    if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+        try:
+            names = sorted(n for n in os.listdir(rt) if n.startswith("wayland-") and not n.endswith(".lock"))
+        except OSError:
+            names = []
+        if names:
+            os.environ["WAYLAND_DISPLAY"] = names[0]
+    if not os.environ.get("XDG_RUNTIME_DIR") and os.path.isdir(rt):
+        os.environ["XDG_RUNTIME_DIR"] = rt
+
+
+# MARK: - Talking to the daemon
+
+def bus_call(method, signature=None, args=(), timeout=10000):
+    """One call to the daemon; raises GLib.Error when it is not there."""
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    params = GLib.Variant(signature, args) if signature else None
+    reply = bus.call_sync(BUS_NAME, OBJECT_PATH, INTERFACE, method, params, None,
+                          Gio.DBusCallFlags.NONE, timeout, None)
+    return reply.unpack() if reply else ()
+
+
+def daemon_call(method, signature=None, args=(), start=True):
+    """A call to the daemon, starting one when none answers. Returns the reply
+    tuple, or None when no daemon could be had (no display, no GTK)."""
+    from gi.repository import GLib
+    try:
+        return bus_call(method, signature, args)
+    except GLib.Error:
+        if not start:
+            return None
+    # No owner and no activation, or an activation that failed: start it here
+    # and wait for the name. A daemon that dies at once has no display.
+    try:
+        proc = subprocess.Popen([sys.executable, os.path.realpath(__file__), "--daemon"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        time.sleep(0.15)
+        try:
+            return bus_call(method, signature, args)
+        except GLib.Error:
+            if proc.poll() is not None:
+                return None
+    return None
+
+
+# MARK: - Subcommands
+
+def info_body(o):
+    if o.info_file:
+        if o.info_file == "-":
+            return sys.stdin.read()
+        path = os.path.expanduser(o.info_file)
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return "The info file could not be read.\n\n`%s`" % path
+    return o.info_md or ""
+
+
+def play_sound(name):
+    """A system sound by its freedesktop name, with the macOS names mapped to
+    the nearest; `default` is the message sound. Silent when nothing plays."""
+    aliases = {"default": "message-new-instant", "glass": "message-new-instant", "ping": "message-new-instant",
+               "pop": "message", "basso": "dialog-error", "sosumi": "dialog-warning", "funk": "dialog-warning",
+               "hero": "complete", "purr": "message", "submarine": "bell", "blow": "message", "bottle": "message",
+               "frog": "message", "morse": "message", "tink": "message", "complete": "complete", "bell": "bell"}
+    base = os.path.splitext(name)[0]
+    key = aliases.get(base.lower(), base)
+    candidates = [os.path.expanduser("~/.local/share/sounds/snotify/%s%s" % (base, ext)) for ext in (".oga", ".ogg", ".wav")]
+    candidates += ["/usr/share/sounds/freedesktop/stereo/%s.oga" % key, "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"]
+    path = next((p for p in candidates if os.path.isfile(p)), None)
+    if not path:
+        return
+    for player in (["pw-play"], ["paplay"], ["canberra-gtk-play", "-f"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"]):
+        if shutil.which(player[0]):
+            try:
+                subprocess.Popen(player + [path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                continue
+            return
+
+
+def post(o):
+    Entry.prune(retention_days())
+    ident = o.group or str(uuid.uuid4()).upper()
+    e = Entry(Entry.new_path(), [], info_body(o))
+    e.set("id", ident)
+    e.set("time", Entry.now_iso())
+    e.set("title", o.title)
+    if o.subtitle is not None:
+        e.set("subtitle", o.subtitle)
+    e.set("body", o.body)
+    if o.sound is not None:
+        e.set("sound", o.sound)
+    if o.group is not None:
+        e.set("group", o.group)
+    if o.on_click is not None:
+        e.set("on_click", o.on_click)
+    if o.sender is not None:
+        e.set("from", o.sender)
+    if o.icon is not None:
+        e.set("icon", o.icon)
+    if o.color is not None:
+        e.set("color", o.color)
+    for k, v in o.meta:
+        e.set("meta." + k, v)
+    for k, v in sender_fields():
+        e.set(k, v)
+    e.set("status", "posting")
+    e.write()
+    if o.group is not None:
+        for old in Entry.all():
+            if old.path != e.path and old.get("group") == o.group and old.get("outcome.replaced_by") is None:
+                old.set("outcome.replaced_by", e.name)
+                old.write()
+                break
+    reply = daemon_call("Post", "(sss)", (e.path, os.environ.get("PATH", ""), os.getcwd()))
+    if reply is not None:
+        status = reply[0]
+        if status.startswith("failed"):
+            fail("post: " + status[len("failed: "):])
+        return
+    # No daemon can run here: the panel's own notification, title and body.
+    e = Entry.load(e.path) or e
+    if shutil.which("notify-send"):
+        cmd = ["notify-send", "-a", "Snotify", o.title, o.body]
+        try:
+            subprocess.run(cmd, check=False, timeout=10)
+            e.set("status", "posted via notify-send")
+            e.write()
+            return
+        except (OSError, subprocess.TimeoutExpired) as err:
+            e.set("status", "failed: notify-send: %s" % err)
+            e.write()
+            fail("post: notify-send: %s" % err)
+    e.set("status", "failed: no display for the banner and no notify-send")
+    e.write()
+    fail("post: no display for the banner and no notify-send")
+
+
+def entries_for(o):
+    items = Entry.all()
+    if o.since:
+        since = Entry.since(o.since)
+        if since is None:
+            fail("--since wants 7d, 36h, 90m or a date like 2026-10-01", 2)
+        items = [e for e in items if (e.time or datetime.min.replace(tzinfo=since.tzinfo)) >= since]
+    q = " ".join(o.query)
+    if q:
+        items = [e for e in items if e.matches(q)]
+    if o.limit > 0:
+        items = items[:o.limit]
+    return items
+
+
+def print_history(o):
+    items = entries_for(o)
+    if o.json:
+        print(json.dumps([e.json for e in items], indent=2, sort_keys=True, ensure_ascii=False))
+        return
+    if o.paths:
+        for e in items:
+            print(e.path)
+        return
+    if not items:
+        print("no match" if o.query else "nothing in " + HISTORY_DIR)
+        return
+    for e in items:
+        when = e.time.strftime("%Y-%m-%d %H:%M") if e.time else " " * 16
+        line = "%s  %-18s  %s" % (when, e.sender[:18], e.title)
+        if e.get("body"):
+            line += "  —  " + e.get("body").replace("\n", " ")
+        if e.get("outcome.clicked"):
+            line += "  [clicked]"
+        print(line)
+
+
+def print_icons(o):
+    q = " ".join(o.query)
+    if not Glyphs.font_file():
+        fail("no Nerd Font beside this program; scripts/fetch-nerd-font.sh fetches it")
+    if o.png:
+        spec = IconSpec(q) if q else None
+        if not (spec and spec.valid and spec.char):
+            hits = Glyphs.search(q, 1)
+            spec = IconSpec(hits[0][0]) if hits else None
+        if not (spec and spec.valid and spec.char):
+            fail("no glyph for " + q)
+        render_glyph_png(spec, parse_color(o.color) if o.color else "#000000", 256, o.png)
+        print("wrote %s (%s)" % (o.png, spec.spec))
+        return
+    hits = Glyphs.search(q, 40 if not q else 200)
+    if not hits:
+        print("no glyph name contains " + q)
+        return
+    for name, char, code in hits:
+        print("%s  %s  U+%s" % (char, name, code.upper()))
+    if not q:
+        print("… %d names; `snotify icons QUERY` narrows them" % len(Glyphs.index()))
+
+
+def run_config(o):
+    if o.config_key is None:
+        notes = {}
+        reply = daemon_call("Status", start=False)
+        if reply:
+            st = reply[0]
+            if config_get("banners") == "auto":
+                notes["banners"] = "%s, %s" % (st.get("destination", "?"), st.get("reason", ""))
+            elif st.get("reason"):
+                notes["banners"] = st.get("reason")
+            if config_get("menubar") == "on":
+                notes["menubar"] = st.get("tray", "")
+        for k in DEFAULTS:
+            line = "%s: %s" % (k, config_get(k))
+            if notes.get(k):
+                line += " (%s)" % notes[k]
+            print(line)
+        return
+    if o.config_value is None:
+        v = config_get(o.config_key)
+        if v is None:
+            fail("unknown setting %s; the settings are %s" % (o.config_key, ", ".join(DEFAULTS)), 2)
+        print(v)
+        return
+    err = config_set(o.config_key, o.config_value)
+    if err:
+        fail(err)
+    print("%s: %s" % (o.config_key, config_get(o.config_key)))
+    # a running daemon picks the change up now rather than at the next post
+    daemon_call("Reload", start=False)
+
+
+# MARK: - Drawing without GTK: the glyph PNG and the app icon
+
+def load_font_map():
+    """The Nerd Font into this process's fontconfig map; Pango 1.56 and later."""
+    import gi
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import PangoCairo
+    path = Glyphs.font_file()
+    fm = PangoCairo.FontMap.get_default()
+    if path and hasattr(fm, "add_font_file"):
+        try:
+            fm.add_font_file(path)
+        except Exception:  # noqa: BLE001 - a font that will not load is a tofu glyph, not a crash
+            pass
+
+
+def render_glyph_png(spec, color, pixels, out):
+    import cairo
+    import gi
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Pango, PangoCairo
+    load_font_map()
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, pixels, pixels)
+    ctx = cairo.Context(surface)
+    layout = PangoCairo.create_layout(ctx)
+    family = FONT_FAMILY if spec.kind == "nerd" else "sans-serif"
+    size = pixels * (0.72 if spec.kind == "nerd" else 0.66)
+    layout.set_font_description(Pango.FontDescription("%s %dpx" % (family, int(size))))
+    layout.set_text(spec.char, -1)
+    _, logical = layout.get_pixel_extents()
+    r, g, b = (int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    ctx.set_source_rgb(r, g, b)
+    ctx.move_to((pixels - logical.width) / 2 - logical.x, (pixels - logical.height) / 2 - logical.y)
+    PangoCairo.show_layout(ctx, layout)
+    surface.write_to_png(out)
+
+
+def render_app_icon(out, pixels=512):
+    """The splat on a dark square, close to the icon Sources/icon.swift draws."""
+    import cairo
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, pixels, pixels)
+    draw_app_icon(cairo.Context(surface), pixels)
+    surface.write_to_png(out)
+
+
+def draw_app_icon(ctx, s, badge=0):
+    """The icon into a cairo context, `s` wide; `badge` puts a count on it."""
+    import math
+    import cairo
+    r = s * 0.22
+    ctx.new_sub_path()
+    ctx.arc(s - r, r, r, -math.pi / 2, 0)
+    ctx.arc(s - r, s - r, r, 0, math.pi / 2)
+    ctx.arc(r, s - r, r, math.pi / 2, math.pi)
+    ctx.arc(r, r, r, math.pi, 3 * math.pi / 2)
+    ctx.close_path()
+    grad = cairo.LinearGradient(0, 0, 0, s)
+    grad.add_color_stop_rgb(0, 0.16, 0.18, 0.21)
+    grad.add_color_stop_rgb(1, 0.09, 0.10, 0.12)
+    ctx.set_source(grad)
+    ctx.fill()
+    ctx.set_source_rgb(0.49, 0.83, 0.13)
+    ctx.arc(s * 0.5, s * 0.42, s * 0.26, 0, 2 * math.pi)
+    ctx.fill()
+    for x, top, length, w in ((0.36, 0.55, 0.22, 0.09), (0.52, 0.6, 0.3, 0.11), (0.66, 0.56, 0.16, 0.08)):
+        ctx.rectangle(s * (x - w / 2), s * top, s * w, s * length)
+        ctx.fill()
+        ctx.arc(s * x, s * (top + length), s * w / 2, 0, 2 * math.pi)
+        ctx.fill()
+    ctx.set_source_rgba(1, 1, 1, 0.35)
+    ctx.arc(s * 0.41, s * 0.33, s * 0.07, 0, 2 * math.pi)
+    ctx.fill()
+    if badge > 0:
+        text = str(badge) if badge < 100 else "99+"
+        br = s * 0.24
+        bx, by = s - br, br
+        ctx.set_source_rgb(1.0, 0.23, 0.19)
+        ctx.arc(bx, by, br, 0, 2 * math.pi)
+        ctx.fill()
+        ctx.set_source_rgb(1, 1, 1)
+        ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(br * (1.5 if len(text) == 1 else 1.1))
+        ext = ctx.text_extents(text)
+        ctx.move_to(bx - ext.width / 2 - ext.x_bearing, by + ext.height / 2)
+        ctx.show_text(text)
+
+
+# MARK: - GTK: the banners, the Info window, the history window
+
+CSS = """
+window.shelf { background: none; background-color: transparent; box-shadow: none; }
+.toast {
+  background-color: alpha(@window_bg_color, 0.97);
+  color: @window_fg_color;
+  border-radius: 18px;
+  border: 1px solid alpha(@window_fg_color, 0.10);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22), 0 1px 2px rgba(0, 0, 0, 0.14);
+  padding: 12px 14px 12px 12px;
+  min-width: 330px;
+}
+.toast.clickable:hover { background-color: mix(@window_bg_color, @window_fg_color, 0.06); }
+.toast .title { font-weight: 700; font-size: 14px; }
+.toast .time { font-size: 11px; opacity: 0.5; }
+.toast .sender { font-size: 11px; font-weight: 700; opacity: 0.55; letter-spacing: 0.3px; }
+.toast .body { font-size: 13px; opacity: 0.82; }
+.toast .close {
+  opacity: 0; min-width: 20px; min-height: 20px; padding: 0; margin: 0;
+  border-radius: 10px; background: alpha(@window_fg_color, 0.10); font-size: 11px; font-weight: 700;
+}
+.toast:hover .close { opacity: 1; }
+.toast .pill { padding: 1px 10px; }
+.badge { border-radius: 9999px; font-weight: 700; }
+.badge.nerd { font-family: "Symbols Nerd Font Mono"; font-weight: 400; }
+.pill {
+  border-radius: 9999px; padding: 2px 10px; font-size: 12px; font-weight: 600;
+  background-color: alpha(@window_fg_color, 0.08); color: @window_fg_color;
+}
+.pill.accent { background-color: alpha(@accent_bg_color, 0.16); color: @accent_color; }
+.pill.green { background-color: alpha(#34c759, 0.16); color: #2a9d48; }
+.pill.red { background-color: alpha(#ff3b30, 0.16); color: #d63a30; }
+.pill.orange { background-color: alpha(#ff9500, 0.18); color: #c47400; }
+.pill.gray { background-color: alpha(@window_fg_color, 0.08); color: alpha(@window_fg_color, 0.7); }
+.row-title { font-weight: 700; }
+.row-time { font-size: 11px; opacity: 0.5; }
+.row-sub { font-size: 12.5px; opacity: 0.75; }
+.row-sender { font-weight: 700; }
+.row-mark { opacity: 0.45; }
+.day-header { font-size: 11px; font-weight: 700; opacity: 0.55; letter-spacing: 0.6px; padding: 10px 14px 4px 14px; }
+.day-count { font-size: 11px; opacity: 0.45; }
+.detail-title { font-size: 22px; font-weight: 800; }
+.detail-when { opacity: 0.6; }
+.detail-body { font-size: 14px; }
+.mono { font-family: monospace; font-size: 12.5px; }
+.facet-count { font-size: 11px; opacity: 0.5; }
+.facet { padding: 2px 6px; }
+.caption { font-size: 11.5px; opacity: 0.6; }
+.sidebar-head { font-size: 11px; font-weight: 700; opacity: 0.5; letter-spacing: 0.6px; margin-top: 10px; }
+.info-card { padding: 14px; }
+.toast.center { padding: 14px 12px 12px 14px; }
+.center-list, .center-list row { background: none; }
+.center-list row:hover { background-color: alpha(@window_fg_color, 0.05); border-radius: 10px; }
+.toast.center .close { opacity: 0.6; }
+"""
+
+_dynamic_rules = {}
+
+
+def dynamic_class(name, rule):
+    """A CSS class made on demand (a colour, a size), added to the display's
+    providers the first time it is asked for."""
+    from gi.repository import Gdk, Gtk
+    if name not in _dynamic_rules:
+        _dynamic_rules[name] = rule
+        prov = Gtk.CssProvider()
+        prov.load_from_string(".%s { %s }" % (name, rule))
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+    return name
+
+
+def tint_class(color):
+    return dynamic_class("tint-" + color[1:], "background-color: alpha(%s, 0.18); color: %s;" % (color, color))
+
+
+def require_gtk():
+    """The gi versions, before any GTK import; and no Vulkan probing, which
+    only logs a warning on a machine without a driver."""
+    import gi
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    for ns, ver in (("Gtk", "4.0"), ("Gdk", "4.0"), ("Adw", "1"), ("Graphene", "1.0"), ("Pango", "1.0"), ("PangoCairo", "1.0")):
+        gi.require_version(ns, ver)
+
+
+def gtk_setup(dark=False):
+    """GTK, libadwaita, the stylesheet and the glyph font; once per process."""
+    require_gtk()
+    from gi.repository import Adw, Gdk, Gtk
+    Adw.init()
+    load_font_map()
+    prov = Gtk.CssProvider()
+    prov.load_from_string(CSS)
+    Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    if dark:
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+
+
+def badge(e, size):
+    """The sender's glyph on a tinted disc, or the initial."""
+    from gi.repository import Gtk
+    char, kind, color = entry_icon(e)
+    label = Gtk.Label(label=char)
+    label.set_size_request(size, size)
+    label.add_css_class("badge")
+    label.add_css_class(tint_class(color))
+    if kind == "nerd":
+        label.add_css_class("nerd")
+    px = int(size * (0.5 if kind == "nerd" else 0.42))
+    label.add_css_class(dynamic_class("px-%d" % px, "font-size: %dpx;" % px))
+    label.set_valign(Gtk.Align.START)
+    return label
+
+
+def pill(text, tone="gray"):
+    from gi.repository import Gtk
+    label = Gtk.Label(label=text)
+    label.add_css_class("pill")
+    label.add_css_class(tone)
+    return label
+
+
+def snapshot_png(widget, path):
+    """The widget drawn by itself into a PNG, no screen capture."""
+    from gi.repository import Graphene, Gtk
+    w, h = widget.get_width(), widget.get_height()
+    if w == 0 or h == 0:
+        fail("cannot render: the window has no size yet")
+    paintable = Gtk.WidgetPaintable.new(widget)
+    snap = Gtk.Snapshot()
+    paintable.snapshot(snap, w, h)
+    node = snap.to_node()
+    if node is None:
+        fail("cannot render")
+    texture = widget.get_native().get_renderer().render_texture(node, Graphene.Rect().init(0, 0, w, h))
+    if not texture.save_to_png(path):
+        fail("cannot write " + path)
+
+
+def run_shell(command, env_path=None, cwd=None):
+    env = dict(os.environ)
+    if env_path:
+        env["PATH"] = env_path
+    try:
+        subprocess.Popen(["/bin/sh", "-c", command], env=env, cwd=cwd if cwd and os.path.isdir(cwd) else None,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as err:
+        sys.stderr.write("Snotify: on-click failed: %s\n" % err)
+
+
+def record(path, key):
+    e = Entry.load(path)
+    if e and not e.get(key):
+        e.set(key, Entry.now_iso())
+        e.write()
+
+
+def copy_text(text):
+    from gi.repository import Gdk
+    Gdk.Display.get_default().get_clipboard().set_content(Gdk.ContentProvider.new_for_value(text))
+
+
+class Toast:
+    """One card on the shelf. Click runs the click command (or opens the entry
+    in the history), Info opens the window, the cross dismisses, and the card
+    goes on its own after `duration` seconds, paused while the pointer is on it."""
+
+    def __init__(self, shelf, e, env_path, cwd):
+        from gi.repository import GLib, Gtk, Pango
+        self.shelf, self.env_path, self.cwd = shelf, env_path, cwd
+        self.timer = None
+        self.revealer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, transition_duration=260)
+        self.card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.card.add_css_class("toast")
+        self.revealer.set_child(self.card)
+        self.fill(e)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda *_: self.pause())
+        motion.connect("leave", lambda *_: self.resume())
+        self.card.add_controller(motion)
+        click = Gtk.GestureClick(button=1)
+        click.connect("released", self.on_click)
+        self.card.add_controller(click)
+        self._Pango = Pango
+        self._GLib = GLib
+
+    def fill(self, e):
+        from gi.repository import Gtk, Pango
+        self.entry = e
+        for child in list(iter_children(self.card)):
+            self.card.remove(child)
+        self.card.append(badge(e, 40))
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title = Gtk.Label(label=e.title, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        title.add_css_class("title")
+        top.append(title)
+        when = e.time.strftime("%H:%M") if e.time else ""
+        time_label = Gtk.Label(label=when)
+        time_label.add_css_class("time")
+        top.append(time_label)
+        close = Gtk.Button(label="✕")
+        close.add_css_class("close")
+        close.add_css_class("flat")
+        close.set_valign(Gtk.Align.CENTER)
+        close.connect("clicked", self.on_dismiss)
+        top.append(close)
+        text.append(top)
+        sender = e.sender
+        if e.get("subtitle"):
+            sender = (sender + " · " if sender else "") + e.get("subtitle")
+        if sender:
+            s = Gtk.Label(label=sender, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+            s.add_css_class("sender")
+            text.append(s)
+        if e.get("body"):
+            body = Gtk.Label(label=e.get("body"), xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                             lines=4, ellipsize=Pango.EllipsizeMode.END, max_width_chars=44)
+            body.add_css_class("body")
+            text.append(body)
+        if e.body.strip():
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, halign=Gtk.Align.END, margin_top=6)
+            info = Gtk.Button(label="Info")
+            info.add_css_class("pill")
+            info.add_css_class("accent")
+            info.connect("clicked", self.on_info)
+            row.append(info)
+            text.append(row)
+        self.card.append(text)
+        if e.get("on_click"):
+            self.card.add_css_class("clickable")
+        else:
+            self.card.remove_css_class("clickable")
+
+    def pause(self):
+        if self.timer:
+            self._GLib.source_remove(self.timer)
+            self.timer = None
+
+    def resume(self):
+        from gi.repository import GLib
+        self.pause()
+        try:
+            seconds = float(config_read()["duration"])
+        except ValueError:
+            seconds = 8.0
+        self.timer = GLib.timeout_add(int(seconds * 1000), self.expire)
+
+    def expire(self):
+        self.timer = None
+        self.shelf.remove(self)
+        return False
+
+    def on_dismiss(self, *_):
+        record(self.entry.path, "outcome.dismissed")
+        self.shelf.remove(self)
+
+    def on_info(self, *_):
+        record(self.entry.path, "outcome.info_opened")
+        self.shelf.daemon.open_info(self.entry.path)
+        self.shelf.remove(self)
+
+    def on_click(self, gesture, n, x, y):
+        # The buttons take their own clicks; a release elsewhere on the card
+        # is the click. GTK delivers the gesture to the card after a button
+        # claimed it, so the pointer location says which it was.
+        picked = self.card.pick(x, y, 0)
+        w = picked
+        while w is not None and w is not self.card:
+            if isinstance(w, self._Gtk().Button):
+                return
+            w = w.get_parent()
+        record(self.entry.path, "outcome.clicked")
+        if self.entry.get("on_click"):
+            run_shell(self.entry.get("on_click"), self.env_path, self.cwd)
+        else:
+            self.shelf.daemon.open_history(None, select=self.entry.path)
+        self.shelf.remove(self)
+
+    @staticmethod
+    def _Gtk():
+        from gi.repository import Gtk
+        return Gtk
+
+
+def iter_children(widget):
+    child = widget.get_first_child()
+    while child is not None:
+        nxt = child.get_next_sibling()
+        yield child
+        child = nxt
+
+
+def list_rows(listbox):
+    """A ListBox's rows; its children also include the headers rows carry."""
+    i = 0
+    while True:
+        row = listbox.get_row_at_index(i)
+        if row is None:
+            return
+        yield row
+        i += 1
+
+
+class Shelf:
+    """The layer-shell window in a corner holding the cards, newest on top;
+    hidden while empty, at most six at once, a repeat of a group replaces its
+    card in place."""
+
+    LIMIT = 6
+
+    def __init__(self, daemon):
+        from gi.repository import Gtk
+        import gi
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as LS
+        self.daemon = daemon
+        self.toasts = []
+        self.window = Gtk.Window(application=daemon.app, decorated=False, resizable=False)
+        # Adwaita paints every window with the `background` class in the
+        # window colour, and that rectangle shows through at the cards'
+        # rounded corners; the shelf has no background of its own at all.
+        self.window.remove_css_class("background")
+        self.window.add_css_class("shelf")
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        # A width request, not a default size: a default size with a -1
+        # height reaches the compositor as a zero-height layer surface, a
+        # protocol error that kills the process.
+        self.box.set_size_request(380, -1)
+        self.window.set_child(self.box)
+        LS.init_for_window(self.window)
+        LS.set_namespace(self.window, "snotify")
+        LS.set_layer(self.window, LS.Layer.OVERLAY)
+        LS.set_keyboard_mode(self.window, LS.KeyboardMode.NONE)
+        self.position = None
+        self.place()
+
+    def place(self):
+        from gi.repository import Gtk4LayerShell as LS
+        pos = config_read()["position"]
+        if pos == self.position:
+            return
+        self.position = pos
+        vertical, _, horizontal = pos.partition("-")
+        for edge in (LS.Edge.TOP, LS.Edge.BOTTOM, LS.Edge.LEFT, LS.Edge.RIGHT):
+            LS.set_anchor(self.window, edge, False)
+            LS.set_margin(self.window, edge, 12)
+        LS.set_anchor(self.window, LS.Edge.BOTTOM if vertical == "bottom" else LS.Edge.TOP, True)
+        if horizontal == "left":
+            LS.set_anchor(self.window, LS.Edge.LEFT, True)
+        elif horizontal == "right":
+            LS.set_anchor(self.window, LS.Edge.RIGHT, True)
+
+    def add(self, e, env_path, cwd):
+        self.place()
+        for t in self.toasts:
+            if t.entry.id == e.id:
+                t.fill(e)
+                t.env_path, t.cwd = env_path, cwd
+                t.resume()
+                return
+        from gi.repository import GLib
+        t = Toast(self, e, env_path, cwd)
+        self.toasts.insert(0, t)
+        self.box.prepend(t.revealer)
+        if not self.window.get_visible():
+            # A layer surface must have a size when it is mapped, so the first
+            # card appears without the slide and the window appears with it.
+            t.revealer.set_transition_duration(0)
+            t.revealer.set_reveal_child(True)
+            self.window.present()
+            GLib.idle_add(lambda: t.revealer.set_transition_duration(260) or False)
+        else:
+            t.revealer.set_reveal_child(True)
+        t.resume()
+        while len(self.toasts) > self.LIMIT:
+            self.remove(self.toasts[-1])
+
+    def remove(self, t):
+        from gi.repository import GLib
+        if t not in self.toasts:
+            return
+        self.toasts.remove(t)
+        t.pause()
+        if not self.toasts:
+            # The last card: the window goes first, since a mapped layer
+            # surface may not shrink to nothing.
+            self.window.set_visible(False)
+            self.box.remove(t.revealer)
+            return
+        t.revealer.set_reveal_child(False)
+
+        def gone():
+            if t.revealer.get_parent() is self.box:
+                self.box.remove(t.revealer)
+            return False
+        GLib.timeout_add(280, gone)
+
+
+class InfoWindow:
+    def __init__(self, app, title, markdown, on_close=None):
+        from gi.repository import Adw, GLib, Gtk
+        self.raw = markdown
+        self.window = Adw.Window(application=app, title=title, default_width=600, default_height=440)
+        view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.WindowTitle(title=title))
+        copy = Gtk.Button(label="Copy")
+        copy.set_tooltip_text("Copy the whole text")
+        copy.connect("clicked", lambda *_: copy_text(self.raw))
+        header.pack_start(copy)
+        view.add_top_bar(header)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        text = markdown if markdown.strip() else "_No info text came with this notification._"
+        label = Gtk.Label(xalign=0, yalign=0, wrap=True, selectable=True, use_markup=True,
+                          margin_top=14, margin_bottom=14, margin_start=16, margin_end=16)
+        label.set_markup(pango_markup(text))
+        label.connect("activate-link", lambda l, uri: open_uri(uri))
+        scroll.set_child(label)
+        view.set_content(scroll)
+        self.window.set_content(view)
+        esc = Gtk.ShortcutController()
+        esc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
+                                          Gtk.CallbackAction.new(lambda *_: self.window.close() or True)))
+        self.window.add_controller(esc)
+        if on_close:
+            self.window.connect("close-request", lambda *_: on_close() and False)
+        self.window.present()
+        # a selectable label takes the focus and selects everything with it
+        GLib.idle_add(lambda: label.select_region(0, 0) or False)
+
+
+def open_uri(uri):
+    from gi.repository import Gtk
+    Gtk.UriLauncher.new(uri).launch(None, None, None, None)
+    return True
+
+
+class HistoryWindow:
+    """Three panes: the calendar and the facets, the list grouped by day, the
+    entry in full. The filter is the search, a day or range, a sender and an
+    outcome, each facet counted against the other three."""
+
+    SHOWS = (("everything", "Everything", "view-list-symbolic"), ("open", "Open", "mail-unread-symbolic"),
+             ("clicked", "Clicked", "input-mouse-symbolic"),
+             ("info_opened", "Info opened", "dialog-information-symbolic"),
+             ("replaced", "Replaced", "view-refresh-symbolic"), ("failed", "Failed", "dialog-warning-symbolic"))
+
+    def __init__(self, app, daemon=None, on_close=None):
+        from gi.repository import Adw, Gio, GLib, Gtk
+        self.app, self.daemon, self.on_close = app, daemon, on_close
+        self.entries = []
+        self.query, self.days, self.sender, self.show_key = "", None, None, "everything"
+        self.anchor = None
+        self.shift = False
+        self.selected = None
+        self.rows = {}
+        self.quiet = True  # until built: the toggles and lists fire while they are made
+        self.window = Adw.ApplicationWindow(application=app, title="Snotify", default_width=1120, default_height=680)
+        self.window.set_size_request(860, 480)
+        view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        self.title = Adw.WindowTitle(title="History", subtitle="")
+        header.set_title_widget(self.title)
+        self.search = Gtk.SearchEntry(placeholder_text="Search title, body, sender, key:text")
+        self.search.set_size_request(280, -1)
+        self.search.connect("search-changed", self.on_search)
+        self.search.connect("stop-search", lambda *_: self.search.set_text(""))
+        self.search.connect("activate", lambda *_: self.list.grab_focus())
+        header.pack_start(self.search)
+        self.buttons = {}
+        for name, icon, tip in (("trash", "user-trash-symbolic", "Move to Trash (Delete)"),
+                                ("copy", "edit-copy-symbolic", "Copy as Markdown (Ctrl+Shift+C)"),
+                                ("reveal", "folder-open-symbolic", "Show in Files (Ctrl+R)"),
+                                ("info", "dialog-information-symbolic", "Open Info Window (Ctrl+I)"),
+                                ("run", "media-playback-start-symbolic", "Run Click Command (Ctrl+Return)")):
+            b = Gtk.Button.new_from_icon_name(icon)
+            b.set_tooltip_text(tip)
+            b.set_action_name("win." + name)
+            header.pack_end(b)
+            self.buttons[name] = b
+        view.add_top_bar(header)
+
+        outer = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, position=270)
+        outer.set_shrink_start_child(False)
+        outer.set_resize_start_child(False)
+        outer.set_start_child(self.build_sidebar())
+        inner = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, position=400)
+        inner.set_shrink_start_child(False)
+        inner.set_shrink_end_child(False)
+        inner.set_start_child(self.build_list())
+        inner.set_end_child(self.build_detail())
+        outer.set_end_child(inner)
+        view.set_content(outer)
+        self.window.set_content(view)
+
+        for name, cb, accels in (("run", self.run_click, ["<Control>Return"]), ("info", self.open_info, ["<Control>i"]),
+                                 ("reveal", self.reveal, ["<Control>r"]), ("copy", self.copy_all, ["<Control><Shift>c"]),
+                                 ("copy-command", self.copy_command, []), ("trash", self.trash, []),
+                                 ("today", lambda *_: self.quick("today"), ["<Control>t"]),
+                                 ("all-days", lambda *_: self.quick("all"), ["<Control>0"]),
+                                 ("prev-month", lambda *_: self.step_month(-1), ["<Control><Alt>Left"]),
+                                 ("next-month", lambda *_: self.step_month(1), ["<Control><Alt>Right"]),
+                                 ("find", lambda *_: self.search.grab_focus(), ["<Control>f"]),
+                                 ("close", lambda *_: self.window.close(), ["<Control>w"])):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", cb)
+            self.window.add_action(action)
+            if accels:
+                app.set_accels_for_action("win." + name, accels)
+        delete = Gtk.ShortcutController()
+        for key in ("Delete", "BackSpace"):
+            delete.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(key), Gtk.NamedAction.new("win.trash")))
+        self.list.add_controller(delete)
+
+        menu = Gio.Menu()
+        for label, action in (("Run Click Command", "win.run"), ("Open Info Window", "win.info"),
+                              ("Show in Files", "win.reveal"), ("Copy as Markdown", "win.copy"),
+                              ("Copy Click Command", "win.copy-command")):
+            menu.append(label, action)
+        section = Gio.Menu()
+        section.append("Move to Trash", "win.trash")
+        menu.append_section(None, section)
+        self.menu = Gtk.PopoverMenu.new_from_model(menu)
+        self.menu.set_parent(self.list)
+        self.menu.set_has_arrow(False)
+        right = Gtk.GestureClick(button=3)
+        right.connect("pressed", self.on_right_click)
+        self.list.add_controller(right)
+
+        self.monitor = None
+        try:
+            os.makedirs(HISTORY_DIR, exist_ok=True)
+            self.monitor = Gio.File.new_for_path(HISTORY_DIR).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            self.monitor.connect("changed", self.on_dir_changed)
+        except GLib.Error:
+            pass
+        self.reload_pending = None
+        self.window.connect("close-request", self.on_close_request)
+        self.quiet = False
+        self.reload()
+
+    # MARK: building
+
+    def build_sidebar(self):
+        from gi.repository import Gdk, Gtk
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=8, margin_bottom=12,
+                      margin_start=12, margin_end=12)
+        self.calendar = Gtk.Calendar()
+        self.calendar.connect("day-selected", self.on_day_selected)
+        for sig in ("next-month", "prev-month", "next-year", "prev-year"):
+            self.calendar.connect(sig, lambda *_: self.mark_calendar())
+        shift = Gtk.GestureClick()
+        shift.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        shift.connect("pressed", lambda g, *_: setattr(self, "shift", bool(g.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK)))
+        self.calendar.add_controller(shift)
+        box.append(self.calendar)
+        ranges = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, homogeneous=True)
+        ranges.add_css_class("linked")
+        self.range_buttons = {}
+        for key, label in (("all", "All"), ("today", "Today"), ("7", "7 days"), ("30", "30 days")):
+            b = Gtk.ToggleButton(label=label)
+            b.connect("toggled", lambda b, k=key: self.on_range_toggled(b, k))
+            ranges.append(b)
+            self.range_buttons[key] = b
+        self.range_buttons["all"].set_active(True)
+        box.append(ranges)
+        self.caption = Gtk.Label(label="All time", xalign=0)
+        self.caption.add_css_class("caption")
+        box.append(self.caption)
+        head = Gtk.Label(label="SENDERS", xalign=0)
+        head.add_css_class("sidebar-head")
+        box.append(head)
+        self.senders = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.senders.add_css_class("navigation-sidebar")
+        self.senders.connect("row-selected", self.on_sender_selected)
+        box.append(self.senders)
+        head2 = Gtk.Label(label="SHOW", xalign=0)
+        head2.add_css_class("sidebar-head")
+        box.append(head2)
+        self.shows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.shows.add_css_class("navigation-sidebar")
+        self.shows.connect("row-selected", self.on_show_selected)
+        box.append(self.shows)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.set_child(box)
+        return scroll
+
+    def build_list(self):
+        from gi.repository import Gtk
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.list.add_css_class("rich-list")
+        self.list.set_header_func(self.header_func)
+        self.list.connect("row-selected", self.on_row_selected)
+        self.list.connect("row-activated", lambda *_: self.run_click())
+        self.list.set_activate_on_single_click(False)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.set_child(self.list)
+        self.list_scroll = scroll
+        return scroll
+
+    def build_detail(self):
+        from gi.repository import Adw, Gtk
+        self.detail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=24, margin_bottom=24,
+                              margin_start=24, margin_end=24)
+        clamp = Adw.Clamp(maximum_size=780, tightening_threshold=600)
+        clamp.set_child(self.detail)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.set_child(clamp)
+        self.detail_scroll = scroll
+        return scroll
+
+    # MARK: data
+
+    def reload(self):
+        self.entries = Entry.all()
+        self.apply()
+
+    def on_dir_changed(self, *_):
+        from gi.repository import GLib
+        if self.reload_pending:
+            GLib.source_remove(self.reload_pending)
+        self.reload_pending = GLib.timeout_add(300, self.reload_now)
+
+    def reload_now(self):
+        self.reload_pending = None
+        self.reload()
+        return False
+
+    @staticmethod
+    def outcome(e, key):
+        if key == "everything":
+            return True
+        if key == "open":
+            return e.is_open
+        if key == "clicked":
+            return bool(e.get("outcome.clicked"))
+        if key == "info_opened":
+            return bool(e.get("outcome.info_opened"))
+        if key == "replaced":
+            return bool(e.get("outcome.replaced_by"))
+        if key == "failed":
+            return e.failed
+        return True
+
+    def in_days(self, e):
+        if self.days is None:
+            return True
+        return e.day is not None and self.days[0] <= e.day <= self.days[1]
+
+    def apply(self):
+        from gi.repository import Gtk
+        q = self.query
+        mq = [e for e in self.entries if e.matches(q)] if q else list(self.entries)
+        shown = [e for e in mq if self.in_days(e) and (self.sender is None or e.sender == self.sender)
+                 and self.outcome(e, self.show_key)]
+        # facets, each against the other three
+        self.counts = {}
+        for e in mq:
+            if (self.sender is None or e.sender == self.sender) and self.outcome(e, self.show_key) and e.day:
+                self.counts[e.day] = self.counts.get(e.day, 0) + 1
+        senders = {}
+        for e in mq:
+            if self.in_days(e) and self.outcome(e, self.show_key):
+                name = e.sender
+                if name not in senders:
+                    senders[name] = [e, 0]
+                senders[name][1] += 1
+        shows = {}
+        for key, _, _ in self.SHOWS:
+            shows[key] = sum(1 for e in mq if self.in_days(e) and (self.sender is None or e.sender == self.sender)
+                             and self.outcome(e, key))
+        self.quiet = True
+        self.fill_senders(senders, len([e for e in mq if self.in_days(e) and self.outcome(e, self.show_key)]))
+        self.fill_shows(shows)
+        self.mark_calendar()
+        self.quiet = False
+        self.fill_list(shown)
+        parts = ["%d of %d" % (len(shown), len(self.entries)) if len(shown) != len(self.entries) else "%d" % len(self.entries)]
+        if self.days:
+            parts.append(self.describe_days())
+        if self.sender is not None:
+            parts.append(self.sender)
+        if self.show_key != "everything":
+            parts.append(dict((k, t) for k, t, _ in self.SHOWS)[self.show_key].lower())
+        if q:
+            parts.append("“%s”" % q)
+        self.title.set_subtitle(" · ".join(parts))
+        self.caption.set_label(self.describe_days())
+        if self.selected not in self.rows:
+            self.selected = None
+            if shown:
+                self.list.select_row(self.rows[shown[0].path])
+            else:
+                self.render(None)
+
+    def describe_days(self):
+        if self.days is None:
+            return "All time"
+        lo, hi = self.days
+        if lo == hi:
+            return lo.strftime("%A %-d %B")
+        if lo.year == hi.year and lo.month == hi.month:
+            return "%d – %d %s" % (lo.day, hi.day, hi.strftime("%b"))
+        return "%s – %s" % (lo.strftime("%-d %b"), hi.strftime("%-d %b"))
+
+    # MARK: sidebar
+
+    def fill_senders(self, senders, total):
+        from gi.repository import Gtk, Pango
+        for row in list(list_rows(self.senders)):
+            self.senders.remove(row)
+        self.sender_rows = {}
+
+        def add(name, e, count):
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            box.add_css_class("facet")
+            if e is None:
+                icon = Gtk.Image.new_from_icon_name("view-list-symbolic")
+                icon.set_size_request(22, 22)
+                box.append(icon)
+            else:
+                box.append(badge(e, 22))
+            text = "All senders" if e is None else (name or "(unnamed)")
+            label = Gtk.Label(label=text, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            box.append(label)
+            c = Gtk.Label(label=str(count))
+            c.add_css_class("facet-count")
+            box.append(c)
+            row.set_child(box)
+            row.sender = name
+            self.senders.append(row)
+            self.sender_rows[name] = row
+            return row
+
+        all_row = add(None, None, total)
+        for name, (e, count) in sorted(senders.items(), key=lambda kv: (-kv[1][1], kv[0])):
+            add(name, e, count)
+        row = self.sender_rows.get(self.sender, all_row)
+        self.senders.select_row(row)
+
+    def fill_shows(self, shows):
+        from gi.repository import Gtk
+        for row in list(list_rows(self.shows)):
+            self.shows.remove(row)
+        self.show_rows = {}
+        for key, title, icon in self.SHOWS:
+            if shows[key] == 0 and key not in ("everything", self.show_key):
+                continue
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            box.add_css_class("facet")
+            im = Gtk.Image.new_from_icon_name(icon)
+            im.set_size_request(22, 22)
+            box.append(im)
+            box.append(Gtk.Label(label=title, xalign=0, hexpand=True))
+            c = Gtk.Label(label=str(shows[key]))
+            c.add_css_class("facet-count")
+            box.append(c)
+            row.set_child(box)
+            row.show_key = key
+            self.shows.append(row)
+            self.show_rows[key] = row
+        self.shows.select_row(self.show_rows[self.show_key])
+
+    def on_sender_selected(self, _list, row):
+        if self.quiet or row is None:
+            return
+        self.sender = row.sender
+        self.apply()
+
+    def on_show_selected(self, _list, row):
+        if self.quiet or row is None:
+            return
+        self.show_key = row.show_key
+        self.apply()
+
+    def mark_calendar(self):
+        self.calendar.clear_marks()
+        year, month = self.calendar.get_property("year"), self.calendar.get_property("month") + 1
+        for d, n in self.counts.items():
+            if d.year == year and d.month == month:
+                self.calendar.mark_day(d.day)
+
+    def on_day_selected(self, cal):
+        if self.quiet:
+            return
+        dt = cal.get_date()
+        d = date(dt.get_year(), dt.get_month(), dt.get_day_of_month())
+        if self.shift and self.anchor:
+            lo, hi = min(self.anchor, d), max(self.anchor, d)
+            self.days = (lo, hi)
+        else:
+            self.anchor = d
+            self.days = (d, d)
+        self.shift = False
+        self.set_range_button(None)
+        self.apply()
+
+    def set_range_button(self, key):
+        self.quiet = True
+        for k, b in self.range_buttons.items():
+            b.set_active(k == key)
+        self.quiet = False
+
+    def on_range_toggled(self, button, key):
+        if self.quiet or not button.get_active():
+            return
+        self.quick(key)
+
+    def quick(self, key):
+        today = date.today()
+        if key == "all":
+            self.days = None
+        elif key == "today":
+            self.days = (today, today)
+        elif key == "7":
+            self.days = (today - timedelta(days=6), today)
+        elif key == "30":
+            self.days = (today - timedelta(days=29), today)
+        self.anchor = self.days[1] if self.days else None
+        self.set_range_button(key)
+        self.apply()
+
+    def step_month(self, delta):
+        from gi.repository import GLib
+        dt = self.calendar.get_date()
+        self.quiet = True
+        self.calendar.select_day(dt.add_months(delta))
+        self.quiet = False
+        self.mark_calendar()
+
+    # MARK: list
+
+    def header_func(self, row, before):
+        from gi.repository import Gtk
+        day = row.entry.day
+        if before is not None and before.entry.day == day:
+            row.set_header(None)
+            return
+        today = date.today()
+        if day == today:
+            text = "Today"
+        elif day == today - timedelta(days=1):
+            text = "Yesterday"
+        elif day is None:
+            text = "Undated"
+        elif day.year == today.year:
+            text = day.strftime("%A %-d %B")
+        else:
+            text = day.strftime("%A %-d %B %Y")
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        label = Gtk.Label(label=text.upper(), xalign=0, hexpand=True)
+        label.add_css_class("day-header")
+        box.append(label)
+        n = sum(1 for e in self.shown if e.day == day)
+        count = Gtk.Label(label=str(n), margin_end=14)
+        count.add_css_class("day-count")
+        box.append(count)
+        row.set_header(box)
+
+    def fill_list(self, shown):
+        from gi.repository import Gtk, Pango
+        self.shown = shown
+        self.quiet = True
+        for row in list(list_rows(self.list)):
+            self.list.remove(row)
+        self.rows = {}
+        for e in shown:
+            row = Gtk.ListBoxRow()
+            row.entry = e
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, margin_top=6, margin_bottom=6,
+                          margin_start=12, margin_end=12)
+            box.append(badge(e, 36))
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            title = Gtk.Label(label=e.title or e.name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            title.add_css_class("row-title")
+            top.append(title)
+            marks = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+            for key, icon in (("body_text", "text-x-generic-symbolic"), ("outcome.clicked", "input-mouse-symbolic"),
+                              ("outcome.info_opened", "dialog-information-symbolic"),
+                              ("outcome.replaced_by", "view-refresh-symbolic"), ("outcome.dismissed", "window-close-symbolic")):
+                if (e.body.strip() if key == "body_text" else e.get(key)):
+                    im = Gtk.Image.new_from_icon_name(icon)
+                    im.set_pixel_size(12)
+                    im.add_css_class("row-mark")
+                    marks.append(im)
+            if e.failed:
+                im = Gtk.Image.new_from_icon_name("dialog-warning-symbolic")
+                im.set_pixel_size(12)
+                im.add_css_class("error")
+                marks.append(im)
+            top.append(marks)
+            t = Gtk.Label(label=e.time.strftime("%H:%M") if e.time else "")
+            t.add_css_class("row-time")
+            top.append(t)
+            text.append(top)
+            second = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, use_markup=True)
+            _, _, color = entry_icon(e)
+            sub = '<span foreground="%s" weight="bold">%s</span>' % (color, _esc(e.sender)) if e.sender else ""
+            if e.get("body"):
+                sub += ("  " if sub else "") + _esc(e.get("body").replace("\n", " "))
+            second.set_markup(sub)
+            second.add_css_class("row-sub")
+            text.append(second)
+            box.append(text)
+            row.set_child(box)
+            self.list.append(row)
+            self.rows[e.path] = row
+        self.quiet = False
+        if self.selected in self.rows:
+            self.list.select_row(self.rows[self.selected])
+            self.render(self.rows[self.selected].entry)
+
+    def on_row_selected(self, _list, row):
+        if self.quiet:
+            return
+        self.selected = row.entry.path if row else None
+        self.render(row.entry if row else None)
+
+    def on_right_click(self, gesture, n, x, y):
+        from gi.repository import Gdk
+        row = self.list.get_row_at_y(int(y))
+        if row is None:
+            return
+        self.list.select_row(row)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        self.menu.set_pointing_to(rect)
+        self.menu.popup()
+
+    def current(self):
+        row = self.list.get_selected_row()
+        return row.entry if row else None
+
+    # MARK: detail
+
+    def render(self, e):
+        from gi.repository import Adw, Gtk, Pango
+        for child in list(iter_children(self.detail)):
+            self.detail.remove(child)
+        for name, b in self.buttons.items():
+            b.set_sensitive(e is not None and (name != "run" or bool(e.get("on_click"))) and (name != "info" or bool(e.body.strip())))
+        if e is None:
+            empty = Adw.StatusPage(icon_name="view-list-symbolic", title="No notification",
+                                   description="Nothing matches, or nothing has been posted yet." if self.entries else
+                                   "Post one with snotify --title and it appears here.")
+            empty.set_vexpand(True)
+            self.detail.append(empty)
+            return
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        head.append(badge(e, 56))
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True, valign=Gtk.Align.CENTER)
+        t = Gtk.Label(label=e.title or e.name, xalign=0, wrap=True, selectable=True)
+        t.add_css_class("detail-title")
+        titles.append(t)
+        when = e.time.strftime("%A %-d %B %Y at %H:%M") if e.time else ""
+        sub = " · ".join(p for p in (e.sender, e.get("subtitle"), when) if p)
+        w = Gtk.Label(label=sub, xalign=0, wrap=True)
+        w.add_css_class("detail-when")
+        titles.append(w)
+        head.append(titles)
+        self.detail.append(head)
+        if e.get("body"):
+            body = Gtk.Label(label=e.get("body"), xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True)
+            body.add_css_class("detail-body")
+            self.detail.append(body)
+        pills = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=6, row_spacing=6,
+                            max_children_per_line=12, homogeneous=False)
+        status = e.get("status", "")
+        if e.failed:
+            pills.insert(pill(status, "red"), -1)
+        elif status:
+            pills.insert(pill(status.capitalize(), "green"), -1)
+        for key, text, tone in (("outcome.clicked", "Clicked", "accent"), ("outcome.info_opened", "Info opened", "accent"),
+                                ("outcome.dismissed", "Dismissed", "gray")):
+            if e.get(key):
+                stamp = e.get(key)
+                try:
+                    stamp = datetime.fromisoformat(stamp).astimezone().strftime("%H:%M")
+                except ValueError:
+                    pass
+                pills.insert(pill("%s %s" % (text, stamp), tone), -1)
+        if e.get("outcome.replaced_by"):
+            pills.insert(pill("Replaced", "orange"), -1)
+        if e.get("sound"):
+            pills.insert(pill("♪ " + e.get("sound"), "gray"), -1)
+        self.detail.append(pills)
+        if e.get("on_click"):
+            group = Adw.PreferencesGroup(title="On click")
+            run = Gtk.Button(label="Run")
+            run.add_css_class("suggested-action")
+            run.set_action_name("win.run")
+            group.set_header_suffix(run)
+            cmd = Gtk.Label(label=e.get("on_click"), xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True)
+            cmd.add_css_class("mono")
+            card = Gtk.Box()
+            card.add_css_class("card")
+            card.add_css_class("info-card")
+            card.append(cmd)
+            cmd.set_hexpand(True)
+            group.add(card)
+            self.detail.append(group)
+        if e.body.strip():
+            group = Adw.PreferencesGroup(title="Info")
+            open_b = Gtk.Button(label="Open")
+            open_b.set_action_name("win.info")
+            group.set_header_suffix(open_b)
+            info = Gtk.Label(xalign=0, wrap=True, selectable=True, use_markup=True, hexpand=True)
+            info.set_markup(pango_markup(e.body))
+            info.connect("activate-link", lambda l, uri: open_uri(uri))
+            card = Gtk.Box()
+            card.add_css_class("card")
+            card.add_css_class("info-card")
+            card.append(info)
+            group.add(card)
+            self.detail.append(group)
+        skip = {"title", "subtitle", "body", "on_click", "from", "icon", "color"}
+        notification = [(k, v) for k, v in e.fields if "." not in k and k not in skip and v]
+        if e.get("icon") or e.get("color"):
+            notification.insert(0, ("icon", " ".join(p for p in (e.get("icon"), e.get("color")) if p)))
+        notification.append(("file", e.name))
+        for title, items in (("Notification", notification),
+                             ("Meta", [(k[5:], v) for k, v in e.fields if k.startswith("meta.")]),
+                             ("Sender", [(k[7:], v) for k, v in e.fields if k.startswith("sender.")]),
+                             ("Terminal", [(k[9:], v) for k, v in e.fields if k.startswith("terminal.")])):
+            if not items:
+                continue
+            group = Adw.PreferencesGroup(title=title)
+            for k, v in items:
+                row = Adw.ActionRow(use_markup=False, subtitle_selectable=True, title_lines=1, subtitle_lines=0)
+                row.set_title(k)
+                row.set_subtitle(v)
+                row.add_css_class("property")
+                group.add(row)
+            self.detail.append(group)
+        self.detail_scroll.get_vadjustment().set_value(0)
+
+    # MARK: actions
+
+    def run_click(self, *_):
+        e = self.current()
+        if e and e.get("on_click"):
+            record(e.path, "outcome.clicked")
+            run_shell(e.get("on_click"), None, e.get("sender.cwd"))
+
+    def open_info(self, *_):
+        e = self.current()
+        if e and e.body.strip():
+            record(e.path, "outcome.info_opened")
+            InfoWindow(self.app, e.title or e.name, e.body)
+
+    def reveal(self, *_):
+        from gi.repository import Gio, Gtk
+        e = self.current()
+        if e:
+            Gtk.FileLauncher.new(Gio.File.new_for_path(e.path)).open_containing_folder(self.window, None, None)
+
+    def copy_all(self, *_):
+        e = self.current()
+        if e:
+            copy_text(e.markdown)
+
+    def copy_command(self, *_):
+        e = self.current()
+        if e and e.get("on_click"):
+            copy_text(e.get("on_click"))
+
+    def trash(self, *_):
+        from gi.repository import Gio, GLib
+        e = self.current()
+        if not e:
+            return
+        try:
+            Gio.File.new_for_path(e.path).trash(None)
+        except GLib.Error:
+            try:
+                os.remove(e.path)
+            except OSError:
+                return
+        self.selected = None
+        self.reload()
+
+    # MARK: showing
+
+    def show(self, query=None, select=None):
+        if query is not None:
+            self.search.set_text(query)
+        self.window.present()
+        if select and select in self.rows:
+            self.list.select_row(self.rows[select])
+
+    def on_search(self, entry):
+        self.query = entry.get_text().strip()
+        self.apply()
+
+    def select(self, path):
+        if path in self.rows:
+            self.list.select_row(self.rows[path])
+
+    def on_close_request(self, *_):
+        if self.monitor:
+            self.monitor.cancel()
+        if self.on_close:
+            self.on_close()
+        return False
+
+
+
+# MARK: - The desktop's own notifications
+
+HISTORY_KEEPERS = ("gnome-shell", "plasma", "swaync", "swaynotificationcenter", "budgie", "cinnamon", "xfce4-notifyd", "cosmic")
+KEEPER_DESKTOPS = ("gnome", "kde", "x-cinnamon", "budgie", "cosmic", "xfce")
+
+
+def server_keeps_history(server, desktop):
+    """Whether the notification server behind org.freedesktop.Notifications
+    keeps what it showed, from its name, else from the desktop's."""
+    if server:
+        name = server[0].lower()
+        if any(k in name for k in HISTORY_KEEPERS):
+            return True
+        if any(k in name for k in ("wf-panel-pi", "mako", "dunst", "notify-osd", "notification-daemon")):
+            return False
+    return any(k in desktop.lower() for k in KEEPER_DESKTOPS)
+
+
+class DesktopNotifier:
+    """Posts through org.freedesktop.Notifications directly, with the glyph as
+    the icon, an Info action and the default action, and listens for the
+    click and the close so the entry records what happened."""
+
+    def __init__(self, daemon):
+        from gi.repository import Gio
+        self.daemon = daemon
+        self.conn = daemon.app.get_dbus_connection()
+        self.live = {}      # notification id -> (path, env_path, cwd)
+        self.groups = {}    # group -> notification id, for replaces_id
+        self.server = self.server_information()
+        if self.server:
+            for signal, cb in (("ActionInvoked", self.on_action), ("NotificationClosed", self.on_closed)):
+                self.conn.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications", signal,
+                                           "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, cb)
+
+    def server_information(self):
+        from gi.repository import Gio, GLib
+        try:
+            reply = self.conn.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                                        "org.freedesktop.Notifications", "GetServerInformation", None, None,
+                                        Gio.DBusCallFlags.NONE, 3000, None)
+            return tuple(reply.unpack())
+        except GLib.Error:
+            return None
+
+    @property
+    def available(self):
+        return self.server is not None
+
+    def icon_path(self, e):
+        char, kind, color = entry_icon(e)
+        if kind == "initial":
+            return ""
+        d = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "snotify-icons")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "%s-%s.png" % ("".join("%04x" % ord(c) for c in char), color[1:]))
+        if not os.path.isfile(path):
+            spec = IconSpec(e.get("icon", "")) if e.get("icon") else None
+            if spec and spec.valid and spec.char:
+                render_glyph_png(spec, color, 128, path)
+        return path if os.path.isfile(path) else ""
+
+    def notify(self, e, env_path, cwd):
+        """Returns None when posted, else a 'failed: ...' string."""
+        from gi.repository import Gio, GLib
+        if not self.available:
+            return "failed: no org.freedesktop.Notifications server on the session bus"
+        actions = ["default", "Open"]
+        if e.body.strip():
+            actions += ["info", "Info"]
+        hints = {"urgency": GLib.Variant("y", 1), "desktop-entry": GLib.Variant("s", "org.lonkar.snotify")}
+        if e.get("sound"):
+            hints["sound-name"] = GLib.Variant("s", "message-new-instant")
+        else:
+            hints["suppress-sound"] = GLib.Variant("b", True)
+        body = e.get("body", "")
+        if e.get("subtitle"):
+            body = e.get("subtitle") + ("\n" + body if body else "")
+        replaces = self.groups.get(e.get("group"), 0) if e.get("group") else 0
+        params = GLib.Variant("(susssasa{sv}i)", ("Snotify", replaces, self.icon_path(e), e.title, body, actions, hints, -1))
+        try:
+            reply = self.conn.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                                        "org.freedesktop.Notifications", "Notify", params, None,
+                                        Gio.DBusCallFlags.NONE, 5000, None)
+        except GLib.Error as err:
+            return "failed: %s" % err.message
+        nid = reply.unpack()[0]
+        self.live[nid] = (e.path, env_path, cwd)
+        if e.get("group"):
+            self.groups[e.get("group")] = nid
+        return None
+
+    def on_action(self, conn, sender, path, iface, signal, params):
+        nid, action = params.unpack()
+        hit = self.live.get(nid)
+        if not hit:
+            return
+        epath, env_path, cwd = hit
+        if action == "info":
+            record(epath, "outcome.info_opened")
+            self.daemon.open_info(epath)
+        else:
+            record(epath, "outcome.clicked")
+            e = Entry.load(epath)
+            if e and e.get("on_click"):
+                run_shell(e.get("on_click"), env_path, cwd)
+            else:
+                self.daemon.open_history(None, select=epath)
+        self.daemon.tray_changed()
+
+    def on_closed(self, conn, sender, path, iface, signal, params):
+        nid, reason = params.unpack()
+        hit = self.live.pop(nid, None)
+        if hit and reason == 2:
+            record(hit[0], "outcome.dismissed")
+            self.daemon.tray_changed()
+
+
+# MARK: - The tray item and its panel
+
+SNI_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="WindowId" type="i" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
+    <property name="OverlayIconName" type="s" access="read"/>
+    <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionIconName" type="s" access="read"/>
+    <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionMovieName" type="s" access="read"/>
+    <property name="IconThemePath" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+    <method name="Activate"><arg type="i" name="x" direction="in"/><arg type="i" name="y" direction="in"/></method>
+    <method name="SecondaryActivate"><arg type="i" name="x" direction="in"/><arg type="i" name="y" direction="in"/></method>
+    <method name="ContextMenu"><arg type="i" name="x" direction="in"/><arg type="i" name="y" direction="in"/></method>
+    <method name="Scroll"><arg type="i" name="delta" direction="in"/><arg type="s" name="orientation" direction="in"/></method>
+    <signal name="NewTitle"/>
+    <signal name="NewIcon"/>
+    <signal name="NewAttentionIcon"/>
+    <signal name="NewOverlayIcon"/>
+    <signal name="NewToolTip"/>
+    <signal name="NewStatus"><arg type="s" name="status"/></signal>
+  </interface>
+</node>
+"""
+
+DBUSMENU_XML = """
+<node>
+  <interface name="com.canonical.dbusmenu">
+    <property name="Version" type="u" access="read"/>
+    <property name="TextDirection" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconThemePath" type="as" access="read"/>
+    <method name="GetLayout">
+      <arg type="i" name="parentId" direction="in"/>
+      <arg type="i" name="recursionDepth" direction="in"/>
+      <arg type="as" name="propertyNames" direction="in"/>
+      <arg type="u" name="revision" direction="out"/>
+      <arg type="(ia{sv}av)" name="layout" direction="out"/>
+    </method>
+    <method name="GetGroupProperties">
+      <arg type="ai" name="ids" direction="in"/>
+      <arg type="as" name="propertyNames" direction="in"/>
+      <arg type="a(ia{sv})" name="properties" direction="out"/>
+    </method>
+    <method name="GetProperty">
+      <arg type="i" name="id" direction="in"/>
+      <arg type="s" name="name" direction="in"/>
+      <arg type="v" name="value" direction="out"/>
+    </method>
+    <method name="Event">
+      <arg type="i" name="id" direction="in"/>
+      <arg type="s" name="eventId" direction="in"/>
+      <arg type="v" name="data" direction="in"/>
+      <arg type="u" name="timestamp" direction="in"/>
+    </method>
+    <method name="EventGroup">
+      <arg type="a(isvu)" name="events" direction="in"/>
+      <arg type="ai" name="idErrors" direction="out"/>
+    </method>
+    <method name="AboutToShow">
+      <arg type="i" name="id" direction="in"/>
+      <arg type="b" name="needUpdate" direction="out"/>
+    </method>
+    <method name="AboutToShowGroup">
+      <arg type="ai" name="ids" direction="in"/>
+      <arg type="ai" name="updatesNeeded" direction="out"/>
+      <arg type="ai" name="idErrors" direction="out"/>
+    </method>
+    <signal name="ItemsPropertiesUpdated">
+      <arg type="a(ia{sv})" name="updatedProps"/>
+      <arg type="a(ias)" name="removedProps"/>
+    </signal>
+    <signal name="LayoutUpdated">
+      <arg type="u" name="revision"/>
+      <arg type="i" name="parent"/>
+    </signal>
+    <signal name="ItemActivationRequested">
+      <arg type="i" name="id"/>
+      <arg type="u" name="timestamp"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+WATCHER = "org.kde.StatusNotifierWatcher"
+
+
+def sni_pixmap(size, badge):
+    """The icon as the protocol wants it: width, height, ARGB bytes in
+    network order. cairo gives native-endian premultiplied BGRA."""
+    import cairo
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    draw_app_icon(cairo.Context(surface), size, badge)
+    surface.flush()
+    data = bytes(surface.get_data())
+    stride = surface.get_stride()
+    out = bytearray(size * size * 4)
+    o = 0
+    for y in range(size):
+        row = data[y * stride:y * stride + size * 4]
+        for i in range(0, size * 4, 4):
+            out[o], out[o + 1], out[o + 2], out[o + 3] = row[i + 3], row[i + 2], row[i + 1], row[i]
+            o += 4
+    return (size, size, bytes(out))
+
+
+class Tray:
+    """A StatusNotifierItem spoken straight on the session bus, with a
+    dbusmenu for the right click. Registers with the watcher when there is
+    one and again whenever one appears, so a panel restart keeps the icon."""
+
+    MENU = ((1, "Open History"), (2, "Clear all"), (3, None), (4, "Quit"))
+
+    def __init__(self, daemon):
+        from gi.repository import Gio
+        self.daemon = daemon
+        self.conn = daemon.app.get_dbus_connection()
+        self.name = "org.kde.StatusNotifierItem-%d-1" % os.getpid()
+        self.count = 0
+        self.registered = False
+        self.watcher_seen = False
+        sni = Gio.DBusNodeInfo.new_for_xml(SNI_XML).interfaces[0]
+        menu = Gio.DBusNodeInfo.new_for_xml(DBUSMENU_XML).interfaces[0]
+        self.ids = [self.conn.register_object("/StatusNotifierItem", sni, self.on_item_call, self.get_item_property, None),
+                    self.conn.register_object("/MenuBar", menu, self.on_menu_call, self.get_menu_property, None)]
+        self.owner = Gio.bus_own_name_on_connection(self.conn, self.name, Gio.BusNameOwnerFlags.NONE, self.on_name, None)
+        self.watch = Gio.bus_watch_name_on_connection(self.conn, WATCHER, Gio.BusNameWatcherFlags.NONE,
+                                                      self.on_watcher_appeared, self.on_watcher_vanished)
+
+    def on_name(self, conn, name):
+        self.register()
+
+    def on_watcher_appeared(self, conn, name, owner):
+        self.watcher_seen = True
+        self.register()
+
+    def on_watcher_vanished(self, conn, name):
+        self.watcher_seen = False
+        self.registered = False
+
+    def register(self):
+        from gi.repository import Gio, GLib
+        if not self.watcher_seen or self.registered:
+            return
+        try:
+            self.conn.call_sync(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem",
+                                GLib.Variant("(s)", (self.name,)), None, Gio.DBusCallFlags.NONE, 3000, None)
+            self.registered = True
+        except GLib.Error as err:
+            sys.stderr.write("Snotify: tray: %s\n" % err.message)
+
+    @property
+    def state(self):
+        if self.registered:
+            return "in the tray"
+        if self.watcher_seen:
+            return "the tray refused the item"
+        return "no tray host on this desktop"
+
+    def destroy(self):
+        from gi.repository import Gio
+        Gio.bus_unwatch_name(self.watch)
+        Gio.bus_unown_name(self.owner)
+        for i in self.ids:
+            self.conn.unregister_object(i)
+
+    def set_count(self, n):
+        from gi.repository import GLib
+        if n == self.count:
+            return
+        self.count = n
+        for signal in ("NewIcon", "NewToolTip"):
+            self.conn.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", signal, None)
+
+    # MARK: the item
+
+    def get_item_property(self, conn, sender, path, iface, prop):
+        from gi.repository import GLib
+        tip = "%d open notification%s" % (self.count, "" if self.count == 1 else "s") if self.count else "No open notifications"
+        values = {
+            "Category": ("s", "ApplicationStatus"), "Id": ("s", "snotify"), "Title": ("s", "Snotify"),
+            "Status": ("s", "Active"), "WindowId": ("i", 0), "IconName": ("s", ""),
+            "IconPixmap": ("a(iiay)", [sni_pixmap(22, self.count), sni_pixmap(48, self.count)]),
+            "OverlayIconName": ("s", ""), "OverlayIconPixmap": ("a(iiay)", []),
+            "AttentionIconName": ("s", ""), "AttentionIconPixmap": ("a(iiay)", []), "AttentionMovieName": ("s", ""),
+            "IconThemePath": ("s", ""), "ToolTip": ("(sa(iiay)ss)", ("", [], "Snotify", tip)),
+            "ItemIsMenu": ("b", False), "Menu": ("o", "/MenuBar"),
+        }
+        sig, value = values[prop]
+        return GLib.Variant(sig, value)
+
+    def on_item_call(self, conn, sender, path, iface, method, params, invocation):
+        if method == "Activate":
+            self.daemon.toggle_center()
+        elif method == "SecondaryActivate":
+            self.daemon.open_history(None)
+        elif method == "ContextMenu":
+            self.daemon.toggle_center()
+        invocation.return_value(None)
+
+    # MARK: the menu
+
+    def item_props(self, i, label):
+        from gi.repository import GLib
+        if label is None:
+            return {"type": GLib.Variant("s", "separator"), "visible": GLib.Variant("b", True)}
+        return {"label": GLib.Variant("s", label), "enabled": GLib.Variant("b", True), "visible": GLib.Variant("b", True)}
+
+    def get_menu_property(self, conn, sender, path, iface, prop):
+        from gi.repository import GLib
+        values = {"Version": ("u", 3), "TextDirection": ("s", "ltr"), "Status": ("s", "normal"), "IconThemePath": ("as", [])}
+        sig, value = values[prop]
+        return GLib.Variant(sig, value)
+
+    def on_menu_call(self, conn, sender, path, iface, method, params, invocation):
+        from gi.repository import GLib
+        if method == "GetLayout":
+            children = [GLib.Variant("(ia{sv}av)", (i, self.item_props(i, label), [])) for i, label in self.MENU]
+            root = (0, {"children-display": GLib.Variant("s", "submenu")}, children)
+            invocation.return_value(GLib.Variant("(u(ia{sv}av))", (1, root)))
+        elif method == "GetGroupProperties":
+            ids = params.unpack()[0]
+            out = [(i, self.item_props(i, label)) for i, label in self.MENU if not ids or i in ids]
+            invocation.return_value(GLib.Variant("(a(ia{sv}))", (out,)))
+        elif method == "GetProperty":
+            i, name = params.unpack()
+            props = dict(self.MENU).get(i)
+            invocation.return_value(GLib.Variant("(v)", (self.item_props(i, props).get(name, GLib.Variant("s", "")),)))
+        elif method == "Event":
+            i, event = params.unpack()[:2]
+            if event == "clicked":
+                self.menu_clicked(i)
+            invocation.return_value(None)
+        elif method == "EventGroup":
+            for i, event, _, _ in params.unpack()[0]:
+                if event == "clicked":
+                    self.menu_clicked(i)
+            invocation.return_value(GLib.Variant("(ai)", ([],)))
+        elif method == "AboutToShow":
+            invocation.return_value(GLib.Variant("(b)", (False,)))
+        elif method == "AboutToShowGroup":
+            invocation.return_value(GLib.Variant("(aiai)", ([], [])))
+        else:
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+
+    def menu_clicked(self, i):
+        from gi.repository import GLib
+        if i == 1:
+            self.daemon.open_history(None)
+        elif i == 2:
+            self.daemon.clear_all()
+        elif i == 4:
+            GLib.idle_add(self.daemon.app.quit)
+
+
+class Center:
+    """The panel behind the tray icon: the open entries newest first, each a
+    click or a clear, with Clear all and History. A layer-shell window in
+    the cards' corner, a plain window where there is no layer-shell."""
+
+    def __init__(self, daemon):
+        from gi.repository import Gtk
+        self.daemon = daemon
+        self.window = Gtk.Window(application=daemon.app, decorated=False, resizable=False, title="Snotify")
+        self.window.remove_css_class("background")
+        self.window.add_css_class("shelf")
+        self.layer = daemon.layer_shell_ok()
+        if self.layer:
+            from gi.repository import Gtk4LayerShell as LS
+            LS.init_for_window(self.window)
+            LS.set_namespace(self.window, "snotify-center")
+            LS.set_layer(self.window, LS.Layer.OVERLAY)
+            LS.set_keyboard_mode(self.window, LS.KeyboardMode.ON_DEMAND)
+            pos = config_read()["position"]
+            vertical, _, horizontal = pos.partition("-")
+            LS.set_anchor(self.window, LS.Edge.BOTTOM if vertical == "bottom" else LS.Edge.TOP, True)
+            LS.set_anchor(self.window, LS.Edge.LEFT if horizontal == "left" else LS.Edge.RIGHT, True)
+            for edge in (LS.Edge.TOP, LS.Edge.BOTTOM, LS.Edge.LEFT, LS.Edge.RIGHT):
+                LS.set_margin(self.window, edge, 8)
+        else:
+            self.window.set_decorated(True)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("toast")
+        card.add_css_class("center")
+        card.set_size_request(420, -1)
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.heading = Gtk.Label(xalign=0, hexpand=True)
+        self.heading.add_css_class("title")
+        head.append(self.heading)
+        clear = Gtk.Button(label="Clear all")
+        clear.add_css_class("pill")
+        clear.connect("clicked", lambda *_: self.daemon.clear_all())
+        head.append(clear)
+        history = Gtk.Button(label="History")
+        history.add_css_class("pill")
+        history.add_css_class("accent")
+        history.connect("clicked", lambda *_: (self.hide(), self.daemon.open_history(None)))
+        head.append(history)
+        card.append(head)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.list.add_css_class("center-list")
+        self.list.set_activate_on_single_click(True)
+        self.list.connect("row-activated", self.on_row)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                    max_content_height=560)
+        scroll.set_child(self.list)
+        card.append(scroll)
+        self.empty = Gtk.Label(label="Nothing waiting. Every banner was seen to.", xalign=0)
+        self.empty.add_css_class("body")
+        card.append(self.empty)
+        self.window.set_child(card)
+        esc = Gtk.ShortcutController()
+        esc.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
+                                          Gtk.CallbackAction.new(lambda *_: self.hide() or True)))
+        self.window.add_controller(esc)
+        self.window.connect("notify::is-active", self.on_active)
+        self.window.connect("close-request", lambda *_: self.hide() or True)
+        self.shown_at = 0.0
+
+    def on_active(self, *_):
+        # a click elsewhere takes the focus and the panel goes with it, once it
+        # has had a moment to receive the focus in the first place
+        if not self.window.get_property("is-active") and self.window.get_visible() and time.time() - self.shown_at > 0.5:
+            self.hide()
+
+    def refresh(self):
+        from gi.repository import Gtk, Pango
+        for row in list(list_rows(self.list)):
+            self.list.remove(row)
+        entries = [e for e in Entry.all() if e.is_open][:60]
+        n = len(entries)
+        self.heading.set_label("Snotify · %d open" % n if n else "Snotify")
+        self.empty.set_visible(n == 0)
+        self.list.set_visible(n > 0)
+        for e in entries:
+            row = Gtk.ListBoxRow()
+            row.entry = e
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, margin_top=6, margin_bottom=6,
+                          margin_start=4, margin_end=4)
+            box.append(badge(e, 32))
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            title = Gtk.Label(label=e.title or e.name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            title.add_css_class("row-title")
+            top.append(title)
+            when = e.time
+            today = date.today()
+            stamp = when.strftime("%H:%M") if when and when.date() == today else (when.strftime("%-d %b %H:%M") if when else "")
+            t = Gtk.Label(label=stamp)
+            t.add_css_class("row-time")
+            top.append(t)
+            text.append(top)
+            second = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, use_markup=True)
+            _, _, color = entry_icon(e)
+            sub = '<span foreground="%s" weight="bold">%s</span>' % (color, _esc(e.sender)) if e.sender else ""
+            if e.get("body"):
+                sub += ("  " if sub else "") + _esc(e.get("body").replace("\n", " "))
+            second.set_markup(sub)
+            second.add_css_class("row-sub")
+            text.append(second)
+            box.append(text)
+            close = Gtk.Button(label="✕")
+            close.add_css_class("close")
+            close.add_css_class("flat")
+            close.set_valign(Gtk.Align.CENTER)
+            close.connect("clicked", lambda b, path=e.path: self.clear(path))
+            box.append(close)
+            row.set_child(box)
+            self.list.append(row)
+
+    def clear(self, path):
+        record(path, "outcome.cleared")
+        self.daemon.tray_changed()
+        self.refresh()
+
+    def on_row(self, _list, row):
+        e = row.entry
+        record(e.path, "outcome.clicked")
+        if e.get("on_click"):
+            run_shell(e.get("on_click"), None, e.get("sender.cwd"))
+        else:
+            self.daemon.open_history(None, select=e.path)
+        self.hide()
+        self.daemon.tray_changed()
+
+    def show(self):
+        self.refresh()
+        self.shown_at = time.time()
+        self.window.present()
+
+    def hide(self):
+        self.window.set_visible(False)
+
+    def toggle(self):
+        if self.window.get_visible():
+            self.hide()
+        else:
+            self.show()
+
+# MARK: - The daemon
+
+class Daemon:
+    def __init__(self):
+        require_gtk()
+        from gi.repository import Adw, Gio, GLib
+        self.app = Adw.Application(application_id=BUS_NAME, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.app.connect("startup", self.on_startup)
+        self.app.connect("activate", lambda *_: self.app.hold())
+        self.shelf = None
+        self.history = None
+        self.notifier = None
+        self.tray = None
+        self.center = None
+        self.monitor = None
+        self.count_pending = None
+        self._layer = None
+        self.GLib = GLib
+
+    def on_startup(self, app):
+        from gi.repository import Gio
+        gtk_setup()
+        conn = app.get_dbus_connection()
+        if conn is None:
+            fail("no session bus")
+        info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION)
+        conn.register_object(app.get_dbus_object_path(), info.interfaces[0], self.on_call, None, None)
+        Entry.prune(retention_days())
+        self.reload()
+
+    def on_call(self, conn, sender, path, iface, method, params, invocation):
+        from gi.repository import GLib
+        try:
+            if method == "Post":
+                status = self.post(*params.unpack())
+                invocation.return_value(GLib.Variant("(s)", (status,)))
+            elif method == "Show":
+                self.open_history(params.unpack()[0])
+                invocation.return_value(None)
+            elif method == "Info":
+                self.open_info(params.unpack()[0])
+                invocation.return_value(None)
+            elif method == "Ping":
+                invocation.return_value(GLib.Variant("(s)", (STATE_DIR,)))
+            elif method == "Status":
+                invocation.return_value(GLib.Variant("(a{ss})", (self.status(),)))
+            elif method == "Reload":
+                self.reload()
+                invocation.return_value(None)
+            elif method == "Quit":
+                invocation.return_value(None)
+                GLib.idle_add(self.app.quit)
+            else:
+                invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+        except Exception as err:  # noqa: BLE001 - the caller gets the message, the daemon stays up
+            invocation.return_dbus_error("org.lonkar.snotify.Error", str(err))
+
+    def layer_shell_ok(self):
+        if self._layer is None:
+            import gi
+            try:
+                gi.require_version("Gtk4LayerShell", "1.0")
+                from gi.repository import Gtk4LayerShell as LS
+                self._layer = bool(LS.is_supported())
+            except (ValueError, ImportError):
+                self._layer = False
+        return self._layer
+
+    def ensure_shelf(self):
+        if self.shelf is None:
+            if not self.layer_shell_ok():
+                return "failed: no layer-shell here (GNOME, X11, or libgtk4-layer-shell0 missing)"
+            self.shelf = Shelf(self)
+        return None
+
+    def ensure_notifier(self):
+        if self.notifier is None:
+            self.notifier = DesktopNotifier(self)
+        return self.notifier
+
+    def destination(self):
+        """Where a post goes and why: the setting, else the table in docs/tissue.md."""
+        setting = config_read()["banners"]
+        server = self.ensure_notifier().server
+        name = server[0] if server else None
+        if setting == "snotify":
+            return "snotify", "set by config"
+        if setting == "desktop":
+            return ("desktop" if server else "none"), ("set by config" if server else "set by config, but no notification server is on the bus")
+        if server_keeps_history(server, os.environ.get("XDG_CURRENT_DESKTOP", "")):
+            return "desktop", "%s keeps a history of its own" % (name or "the desktop")
+        if self.layer_shell_ok():
+            return "snotify", ("%s keeps nothing after the banner" % name) if name else "no notification server here"
+        if server:
+            return "desktop", "no layer-shell here for cards of our own"
+        return "none", "no notification server and no layer-shell"
+
+    def post(self, path, env_path, cwd):
+        e = Entry.load(path)
+        if e is None:
+            return "failed: cannot read " + path
+        dest, reason = self.destination()
+        err = None
+        if dest == "snotify":
+            err = self.ensure_shelf()
+            if err is None:
+                self.shelf.add(e, env_path, cwd)
+                if e.get("sound"):
+                    play_sound(e.get("sound"))
+                e.set("status", "posted")
+                e.write()
+                self.tray_changed()
+                return "posted"
+            dest = "desktop" if self.ensure_notifier().available else "none"
+        if dest == "desktop":
+            err = self.ensure_notifier().notify(e, env_path, cwd)
+            if err is None:
+                e.set("status", "posted via desktop")
+                e.write()
+                self.tray_changed()
+                return "posted via desktop"
+        err = err or ("failed: nowhere to show a banner (%s)" % reason)
+        e.set("status", err)
+        e.write()
+        return err
+
+    def status(self):
+        dest, reason = self.destination()
+        open_count = sum(1 for e in Entry.all() if e.is_open)
+        tray = self.tray.state if self.tray else "off"
+        return {"destination": dest, "reason": reason, "tray": tray, "open": str(open_count)}
+
+    def reload(self):
+        """The settings again: the tray comes and goes with `menubar`."""
+        from gi.repository import Gio, GLib
+        want = config_read()["menubar"] == "on"
+        if want and self.tray is None:
+            self.tray = Tray(self)
+            try:
+                os.makedirs(HISTORY_DIR, exist_ok=True)
+                self.monitor = Gio.File.new_for_path(HISTORY_DIR).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+                self.monitor.connect("changed", lambda *_: self.tray_changed())
+            except GLib.Error:
+                self.monitor = None
+            self.tray_changed()
+        elif not want and self.tray is not None:
+            self.tray.destroy()
+            self.tray = None
+            if self.monitor:
+                self.monitor.cancel()
+                self.monitor = None
+            if self.center:
+                self.center.hide()
+
+    def tray_changed(self):
+        """The badge and the panel follow the files, a beat after they change."""
+        from gi.repository import GLib
+        if self.tray is None:
+            return
+        if self.count_pending:
+            GLib.source_remove(self.count_pending)
+        self.count_pending = GLib.timeout_add(250, self.recount)
+
+    def recount(self):
+        self.count_pending = None
+        if self.tray is not None:
+            self.tray.set_count(sum(1 for e in Entry.all() if e.is_open))
+        if self.center is not None and self.center.window.get_visible():
+            self.center.refresh()
+        return False
+
+    def toggle_center(self):
+        if self.center is None:
+            self.center = Center(self)
+        self.center.toggle()
+
+    def clear_all(self):
+        for e in Entry.all():
+            if e.is_open:
+                e.set("outcome.cleared", Entry.now_iso())
+                e.write()
+        if self.center is not None:
+            self.center.refresh()
+        self.tray_changed()
+
+    def open_history(self, query, select=None):
+        if self.history is None:
+            self.history = HistoryWindow(self.app, self, on_close=self.history_closed)
+        self.history.show(query, select)
+
+    def history_closed(self):
+        self.history = None
+
+    def open_info(self, path):
+        e = Entry.load(path)
+        title = e.title if e else os.path.basename(path)
+        body = e.body if e else "The info file is gone.\n\n`%s`" % path
+        InfoWindow(self.app, title or "Info", body)
+
+    def run(self):
+        self.app.run([])
+
+
+def find_layer_shell_lib():
+    """libgtk4-layer-shell.so.0 by path: ldconfig is not on a user's PATH on
+    Debian, so ctypes.util.find_library cannot be asked."""
+    import glob
+    for pattern in ("/usr/lib/*/libgtk4-layer-shell.so.0", "/usr/lib/libgtk4-layer-shell.so.0",
+                    "/usr/lib64/libgtk4-layer-shell.so.0", "/usr/local/lib/libgtk4-layer-shell.so.0",
+                    "/usr/local/lib/*/libgtk4-layer-shell.so.0"):
+        hits = sorted(glob.glob(pattern))
+        if hits:
+            return hits[0]
+    return None
+
+
+def layer_shell_preloaded():
+    """gtk4-layer-shell has to be linked in before GTK opens the Wayland
+    connection; Python loads it too late, so the daemon re-execs itself with
+    the library in LD_PRELOAD. Returns False when it is not there at all."""
+    if "gtk4-layer-shell" in os.environ.get("LD_PRELOAD", ""):
+        return True
+    lib = find_layer_shell_lib()
+    if not lib:
+        return False
+    env = dict(os.environ)
+    env["LD_PRELOAD"] = (lib + " " + env["LD_PRELOAD"]).strip() if env.get("LD_PRELOAD") else lib
+    os.execve(sys.executable, [sys.executable] + sys.argv, env)
+
+
+def run_local(build, snapshot=None, dark=False):
+    """A window in this process, for show and --show-info without a daemon
+    and for --snapshot: GTK runs until the window closes or the PNG is written."""
+    require_gtk()
+    from gi.repository import Adw, Gio, GLib
+    app = Adw.Application(application_id=None, flags=Gio.ApplicationFlags.NON_UNIQUE)
+    holder = {}
+
+    def activate(app):
+        gtk_setup(dark)
+        holder["window"] = build(app)
+        if snapshot:
+            def shoot():
+                snapshot_png(holder["window"], snapshot)
+                app.quit()
+                return False
+            GLib.timeout_add(700, shoot)
+    app.connect("activate", activate)
+    app.run([])
+
+
+def preview(out, dark=False):
+    """Three sample cards in a plain window, rendered to a PNG, for checking
+    the design without posting anything."""
+    require_gtk()
+    from gi.repository import Gtk
+
+    def sample(title, body, sender, icon, color, info=False, on_click=False, subtitle=None):
+        e = Entry("/dev/null", [("id", title), ("time", Entry.now_iso()), ("title", title), ("body", body),
+                                ("from", sender), ("icon", icon), ("color", color)], "Some *Info* text" if info else "")
+        if on_click:
+            e.set("on_click", "true")
+        if subtitle:
+            e.set("subtitle", subtitle)
+        return e
+
+    def build(app):
+        win = Gtk.Window(application=app, default_width=440, title="Snotify preview")
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=24, margin_bottom=24,
+                        margin_start=30, margin_end=30)
+        win.set_child(outer)
+
+        class FakeShelf:
+            daemon = None
+
+            def remove(self, t):
+                pass
+        shelf = FakeShelf()
+        for e in (sample("Backup done", "412 files changed, 1.3 GB, 4 m 12 s. Nothing was deleted.", "backup.sh",
+                         "fa-check_circle", "green", info=True, on_click=True),
+                  sample("Claude finished in snotify", "The Linux build posts its first banner. Three files changed.",
+                         "Claude Code", "md-robot", "teal", info=True, on_click=True),
+                  sample("Deploy failed", "api v2.14.0 rolled back after 2 of 3 pods crashed on start", "deploy.sh",
+                         "fa-warning", "red", subtitle="staging")):
+            t = Toast(shelf, e, "", "")
+            t.revealer.set_reveal_child(True)
+            outer.append(t.revealer)
+        win.present()
+        return win
+    run_local(build, out, dark)
+
+
+def main():
+    ensure_session_env()
+    o = parse(sys.argv[1:])
+    if o.mode == "post":
+        post(o)
+    elif o.mode == "history":
+        print_history(o)
+    elif o.mode == "icons":
+        print_icons(o)
+    elif o.mode == "config":
+        run_config(o)
+    elif o.mode == "app-icon":
+        render_app_icon(o.out)
+        print("wrote " + o.out)
+    elif o.mode in ("quit", "ping"):
+        from gi.repository import GLib
+        try:
+            if o.mode == "quit":
+                bus_call("Quit")
+                print("stopped")
+            else:
+                print(bus_call("Ping")[0])
+        except GLib.Error:
+            print("not running")
+            sys.exit(1)
+    elif o.mode == "daemon":
+        if layer_shell_preloaded() is False:
+            sys.stderr.write("Snotify: gir1.2-gtk4layershell-1.0 is not installed; banners go to notify-send\n")
+        Daemon().run()
+    elif o.mode == "preview":
+        preview(o.out, o.dark)
+    elif o.mode == "show-info":
+        path = os.path.expanduser(o.show_info)
+        e = Entry.load(path)
+        if e:
+            md, title = e.body, o.title or e.title
+        else:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    md = f.read()
+            except OSError:
+                md = "The info file is gone.\n\n`%s`" % path
+            title = o.title or os.path.basename(path)
+        run_local(lambda app: InfoWindow(app, title, md).window, o.snapshot, o.dark)
+    elif o.mode in ("show", "launched"):
+        q = " ".join(o.query)
+        if o.snapshot is None and not o.dark:
+            if daemon_call("Show", "(s)", (q,)) is not None:
+                return
+            fail("no display for the window")
+        run_local(lambda app: _local_history(app, q), o.snapshot, o.dark)
+
+
+def _local_history(app, query):
+    w = HistoryWindow(app)
+    w.show(query)
+    return w.window
+
+
+if __name__ == "__main__":
+    main()

@@ -36,9 +36,11 @@
 # The app is looked for as SNOTIFY_APP, then the bundle this script sits inside
 # (the Homebrew formula links Contents/Resources/bin/snotify onto PATH), then
 # ~/Applications/Snotify.app (`just install`) and /Applications/Snotify.app.
-# Without one this falls back to osascript on macOS and notify-send elsewhere,
-# with the title, body and sound only: a click then does nothing,
-# nothing is kept, and the subcommands say so.
+# On Linux it is linux/snotify-app, beside this script once installed
+# (scripts/snotify-linux.sh) or under linux/ in a checkout, then
+# ~/.local/share/snotify. Without one this falls back to osascript on macOS
+# and notify-send elsewhere, with the title, body and sound only: a click
+# then does nothing, nothing is kept, and the subcommands say so.
 set -euo pipefail
 
 self=${0##*/}
@@ -47,18 +49,29 @@ here=$(cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0
 usage() { sed -n '5,30p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 bin=""
-for app in "${SNOTIFY_APP:-}" "$here/../../.." "$HOME/Applications/Snotify.app" /Applications/Snotify.app; do
-  [[ -n $app && -x $app/Contents/MacOS/Snotify ]] || continue
-  bin=$app/Contents/MacOS/Snotify
-  break
-done
-if [[ -n $bin && $(uname -s) == Darwin ]]; then
-  exec "$bin" "$@"
-fi
+bin=""
+case $(uname -s) in
+  Darwin)
+    for app in "${SNOTIFY_APP:-}" "$here/../../.." "$HOME/Applications/Snotify.app" /Applications/Snotify.app; do
+      [[ -n $app && -x $app/Contents/MacOS/Snotify ]] || continue
+      bin=$app/Contents/MacOS/Snotify
+      break
+    done ;;
+  Linux)
+    # linux/snotify-app: beside bin/ once scripts/snotify-linux.sh installed it,
+    # under linux/ in a checkout
+    for app in "${SNOTIFY_APP:-}" "$here/../snotify-app" "$here/../linux/snotify-app" \
+      "$HOME/.local/share/snotify/snotify-app" /usr/local/share/snotify/snotify-app; do
+      [[ -n $app && -x $app ]] || continue
+      bin=$app
+      break
+    done ;;
+esac
+[[ -z $bin ]] || exec "$bin" "$@"
 
 case ${1:-} in
   history|show|config|icons)
-    printf '%s: %s needs Snotify.app, which is not installed; see https://github.com/lonkar-org/snotify\n' "$self" "$1" >&2
+    printf '%s: %s needs Snotify.app on macOS or linux/snotify-app on Linux, and neither is installed; see https://github.com/lonkar-org/snotify\n' "$self" "$1" >&2
     exit 1 ;;
 esac
 title="" body="" sound=""

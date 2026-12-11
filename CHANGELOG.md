@@ -109,3 +109,25 @@ Homebrew formula; `just release X.Y.Z` cuts the next section from Unreleased.
 - The icon: a green splat on a dark square, drawn by `Sources/icon.swift`.
 - `just demo` (`scripts/snotify-demo.sh`): twenty notifications from four
   mocked senders, so the history window has something to show.
+- Linux: `linux/snotify-app`, one Python file on GTK 4, libadwaita and
+  gtk4-layer-shell, with the same command line, the same history files and
+  the same window, and banners of its own, cards in a corner of a Wayland
+  desktop with the glyph, title, sender, body, an Info button, the click and
+  the sound; a daemon started by D-Bus activation draws them and records what
+  happens to them. `bin/snotify` finds it beside itself or under `linux/`.
+  `scripts/snotify-linux.sh install | status | uninstall | test | ci | shot`,
+  `just linux`, does the install, the tests and a screenshot, here or on a
+  host over ssh with `--host`. Under GNOME or X11 the banner goes to
+  `notify-send` and the rest works. First run on a Raspberry Pi 5 with Debian
+  13 and labwc.
+- Linux, where a missed banner goes (docs/tissue.md): `snotify config
+  banners auto|snotify|desktop` sends a post to the desktop's own
+  notification center where there is one (GNOME, KDE, swaync) and to
+  Snotify's cards where there isn't, `auto` reading the server's name;
+  `desktop` is the `org.freedesktop.Notifications` call made directly, with
+  the glyph, an Info action and the click, and the outcomes recorded from
+  its signals. An entry is open until clicked, Info opened, dismissed or
+  cleared, the history window has an Open facet, and `snotify config menubar
+  on` puts a tray item in the panel (StatusNotifierItem, any panel that
+  hosts one) with a count badge, a menu, and a panel of the open entries on
+  click, each a click or a clear, with Clear all and History.

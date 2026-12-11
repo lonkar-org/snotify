@@ -32,6 +32,11 @@ test-app dir="dist":
     {{scripts}}/snotify-app.sh build {{dir}}
     {{scripts}}/snotify-app-test.sh {{dir}}/Snotify.app
 
+# just linux install --host pi   (install | status | uninstall | test | ci; --host HOST does it there over ssh)
+# Snotify on Linux (linux/snotify-app): install from this checkout, check it, remove it, or run the tests
+linux cmd *args:
+    {{scripts}}/snotify-linux.sh {{cmd}} {{args}}
+
 # Fill the history with twenty demo notifications from four mocked senders, then `snotify show`
 demo *args:
     {{scripts}}/snotify-demo.sh {{args}}

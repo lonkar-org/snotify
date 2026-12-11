@@ -18,7 +18,7 @@ Why an app and not `osascript -e 'display notification'`: that banner is attribu
 
 ## Install
 
-macOS 13 or later. Both paths build the app on your machine, so nothing is downloaded that Gatekeeper would block: no quarantine flag to clear and nothing to notarize. The first banner makes macOS ask once whether Snotify may notify; the answer is kept under System Settings > Notifications > Snotify.
+macOS 13 or later, or Linux with a Wayland desktop (the Linux section below). On macOS both paths build the app on your machine, so nothing is downloaded that Gatekeeper would block: no quarantine flag to clear and nothing to notarize. The first banner makes macOS ask once whether Snotify may notify; the answer is kept under System Settings > Notifications > Snotify.
 
 ### Homebrew
 
@@ -45,6 +45,20 @@ just test --scheduled   # the same, posted by a one-off LaunchAgent, the way a s
 ```
 
 A local build isn't quarantined so there's nothing to clear. The signature is ad hoc with a fixed identifier and the notification permission is remembered by it, so a rebuild doesn't ask again.
+
+### Linux
+
+The same command, the same history files and the same window, with banners of its own: cards in a corner of the screen, drawn by Snotify and not by the panel, with the sender's glyph, the title, the body, an Info button and the click. It is one Python file on GTK 4 and libadwaita in `linux/`, and the banners need a Wayland compositor that speaks layer-shell: labwc (Raspberry Pi OS), sway, Hyprland, river, wayfire, KDE. Under GNOME or X11 the history and the window still work and the banner goes to `notify-send`.
+
+```sh
+sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gtk4layershell-1.0 libgtk4-layer-shell0 jq
+git clone https://github.com/lonkar-org/snotify
+cd snotify
+scripts/snotify-linux.sh install   # copies to ~/.local/share/snotify, links ~/.local/bin/snotify and snotify-claude and the skill, writes the D-Bus service and a desktop entry
+scripts/snotify-linux.sh test      # the history, the subcommands and, with a display, the banner and the windows
+```
+
+The daemon that draws the banners starts on the first post, through D-Bus activation, and stays for the session; `snotify-app --quit` stops it. `snotify config duration 5` is how long a card stays, `snotify config position bottom-right` which corner. Where the desktop keeps notifications of its own (GNOME, KDE, swaync) the post goes there instead, with the glyph, an Info button and the click, and `snotify config banners snotify|desktop` overrides the choice; `snotify config` says what it picked and why. A banner nobody clicked stays open until it is clicked, dismissed or cleared, the window's Open facet lists those, and `snotify config menubar on` puts Snotify in the tray with a count on the icon and, on click, the open ones to act on or clear. The daemon starts with the first post and nothing starts it at login yet, so after a reboot the icon is back with the first banner; a `login` setting with an autostart entry, like the Mac's, is in docs/tissue.md and not built. From a Mac, `just linux install --host pi` does the install on a machine over ssh, `just linux ci --host pi` runs the Linux leg of CI there, and `just linux shot out.png --host pi` posts three banners and brings back a screenshot.
 
 ## Use
 
@@ -79,7 +93,7 @@ A script that posts the same thing every night gets the same glyph in the same c
 
 The Info window also opens directly and that's how the rendering is checked from a script: `Snotify --show-info notes.md` and, with `--snapshot out.png`, a PNG of it without screen capture or its permission. `just snapshot notes.md out.png` is that.
 
-Without the app `snotify` falls back to `osascript` on macOS and `notify-send` elsewhere, title, body and sound only; a click then doesn't do anything and nothing is kept. `SNOTIFY_APP` points it at a bundle somewhere else.
+Without the app `snotify` falls back to `osascript` on macOS and `notify-send` elsewhere, title, body and sound only; a click then doesn't do anything and nothing is kept. `SNOTIFY_APP` points it at a bundle somewhere else. `just test-linux HOST` runs that fallback, the hook tests and shellcheck on a Linux box over ssh, the same checks as CI's Ubuntu leg.
 
 ## History
 
@@ -142,6 +156,8 @@ Three panes. The sidebar has a calendar with a dot under every day something was
 
 It opens from a double-click on Snotify.app, from Spotlight, with Cmd-Y, from the menu bar item, or with `snotify show [QUERY]`, which hands the query to the instance already running when there is one and opens its own otherwise. `snotify show --snapshot out.png` renders it to a file the way `just snapshot` renders the Info window, no screen capture involved, and `--dark` renders it in dark mode. `just preview out.png` is that over a synthesised history, for looking at a change to the window.
 
+On Linux it is the same three panes in GTK, opened from the menu or `snotify show`, with Ctrl where macOS has Cmd, Show in Files for Reveal in Finder, and a day or range picked on the calendar by click and shift-click.
+
 ### Menu bar, Dock, login
 
 Nothing runs between banners unless you ask. Three settings, each off until set:
@@ -203,10 +219,11 @@ The skill itself is only the acknowledgement line; the hooks don't need any help
 
 - `Sources/main.swift`: the app's entry, the command line and the lifecycle: post and exit, a subcommand, resident, or launched by macOS for a click. `History.swift` is the file format and the sender lookup, `HistoryWindow.swift` the window, `Icons.swift` the glyphs, `Resident.swift` the settings, the login agent and the menu bar item, `Markdown.swift` and `InfoWindow.swift` the Info rendering, which VoiceOver reads.
 - `Sources/icon.swift`: draws the app's icon set at build time. `Resources/nerd-fonts/`: Symbols Nerd Font Mono and its name index, vendored by `scripts/fetch-nerd-font.sh` from a pinned release.
+- `linux/snotify-app`: the Linux build, one Python file on GTK 4, libadwaita and gtk4-layer-shell: the same command line and history, the banners as cards of its own, the daemon behind them, the Info and history windows. `scripts/snotify-linux.sh` installs, checks, tests and screenshots it, here or on a host over ssh; `scripts/snotify-linux-app-test.sh` is its test.
 - `bin/snotify`: the command. `bin/snotify-claude`: the Claude Code hook. Both print their header comment as usage.
 - `skills/notify`: the `/notify` skill. `hooks/hooks.json` and `.claude-plugin/`: the plugin.
 - `scripts/snotify-app.sh`: build, tarball, install, status, test, uninstall. `scripts/formula-test.sh`: the Homebrew formula installed from a tarball of HEAD through a throwaway tap. `scripts/snotify-app-test.sh`: the built app against a temporary state directory. `scripts/snotify-claude-test.sh`: the hook against fake transcripts. `scripts/snotify-demo.sh`: twenty demo notifications from four mocked senders, `just demo`.
-- `docs/`: `docs/mucus.md` is what doesn't change, no polling, no duplicating, one history in files, a gate the user owns. `docs/sneeze.md` is the default sound, a tally that builds up to a sneeze, decided and not built yet. `docs/congestion.md` is the gate's first opening: levels, a budget per sender, states that withdraw, digests and the noise report, decided and not built yet.
+- `docs/`: `docs/mucus.md` is what doesn't change, no polling, no duplicating, one history in files, a gate the user owns. `docs/sneeze.md` is the default sound, a tally that builds up to a sneeze, decided and not built yet. `docs/congestion.md` is the gate's first opening: levels, a budget per sender, states that withdraw, digests and the noise report, decided and not built yet. `docs/tissue.md` is where a missed banner goes on Linux: the desktop's own center where there is one, Snotify's cards and a tray item with a panel of the open ones where there isn't, decided and not built yet.
 - `homebrew/`: the formula, which builds the app from a release tarball on the user's machine, and the script that points it at a release; the release workflow copies them into [lonkar-org/homebrew-tap](https://github.com/lonkar-org/homebrew-tap).
 - `.github/workflows/`: `ci.yml` runs what `just ci` runs, `release.yml` packs the source tarball on a `v*` tag, proves the formula installs from it and publishes after an approval, `markdown.yml` lints the Markdown.
 

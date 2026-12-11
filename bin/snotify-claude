@@ -92,7 +92,9 @@ terminal_app() {
 click_command() { # click_command PANE TERMINAL
   local parts=()
   [[ -n $1 ]] && parts+=("tmux switch-client -t '$1'")
-  if [[ -n $2 ]]; then
+  # `open` brings the terminal forward on macOS; Linux has no one way to do
+  # that, so there the click is the tmux switch alone
+  if [[ -n $2 && $(uname -s) == Darwin ]]; then
     if [[ $2 == *.* ]]; then parts+=("open -b '$2'"); else parts+=("open -a '$2'"); fi
   fi
   local IFS=';'
