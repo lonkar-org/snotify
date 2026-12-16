@@ -44,7 +44,8 @@
 # and orange for a question, and --meta carries the session id, the project and
 # the pane, so `snotify history from:claude` or `project:myrepo` finds it.
 #
-# Needs jq, for the hook events and the transcript.
+# Needs jq, for the hook events and the transcript. As a hook it always exits
+# 0 and writes any error to ~/.local/state/snotify/claude.log.
 set -euo pipefail
 
 self=${0##*/}
@@ -57,6 +58,24 @@ state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/snotify/claude
 grace=${SNOTIFY_CLAUDE_GRACE:-3}
 
 die() { printf '%s: error: %s\n' "$self" "$1" >&2; exit 1; }
+
+# As a hook (prompt, stop, asked) any failure would be shown on every prompt
+# and one setup shared across hosts runs this where the app, jq or a Mac may
+# be missing. So a hook exits 0 whatever happened and its errors go to
+# claude.log; by hand (arm, disarm, status) errors still fail loudly.
+case ${1:-} in
+  prompt|stop|asked)
+    log=${XDG_STATE_HOME:-$HOME/.local/state}/snotify/claude.log
+    if mkdir -p "${log%/*}" 2>/dev/null; then exec 2>>"$log"; else exec 2>/dev/null; fi
+    hook_event=$1
+    hook_exit() {
+      local rc=$?
+      (( rc == 0 )) || printf '%s %s %s: exit %d\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$self" "$hook_event" "$rc" >&2
+      exit 0
+    }
+    trap hook_exit EXIT
+    ;;
+esac
 
 # Hooks hand their event as JSON on stdin; nothing else reads it.
 read_event() {

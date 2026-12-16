@@ -168,3 +168,65 @@ else
   echo "7 skipped: no display here"
   echo "8 skipped: no display here"
 fi
+
+# 9. remote (docs/remote.md): a post handed to a Mac over a socket, as the
+# Mac's ssh -R would put it in XDG_RUNTIME_DIR/snotify. A stand-in listener
+# takes the place of the Mac: it reads the name line and the file and
+# answers ok. The runtime dir is this run's own, so no real Mac sees these.
+run=$t/run
+mkdir -p "$run/snotify" && chmod 700 "$run"
+listen() { # listen SOCKET OUT: take one post, write it to OUT, answer ok
+  python3 - "$1" "$2" <<'PY' &
+import os, socket, sys
+path, out = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path); s.listen(1); s.settimeout(30)
+c, _ = s.accept()
+data = b""
+while True:
+    b = c.recv(65536)
+    if not b:
+        break
+    data += b
+open(out, "wb").write(data)
+c.sendall(b"ok\n"); c.close(); s.close(); os.unlink(path)
+PY
+  for _ in $(seq 1 40); do [[ -S $1 ]] && return 0; sleep 0.1; done
+  fail "the stand-in Mac did not start listening on $1"
+}
+remote() { XDG_RUNTIME_DIR=$run WAYLAND_DISPLAY='' DISPLAY='' timeout 20 "$app" "$@"; }
+status_of() { sed -n 's/^status: "\(.*\)"$/\1/p' "$(grep -l "^title: \"$1\"$" "$hist"/*.md)"; }
+
+snotify config banners remote >/dev/null
+listen "$run/snotify/mac-test.sock" "$t/got"
+remote --title "To the Mac" --body "over the socket" --from tester || fail "a remote post exited $?"
+wait
+[[ $(status_of "To the Mac") == "posted to test" ]] || fail "the remote post's status: $(status_of "To the Mac")"
+name=$(basename "$(grep -l '^title: "To the Mac"$' "$hist"/*.md)")
+[[ $(head -1 "$t/got") == "$name" ]] || fail "the Mac got $(head -1 "$t/got"), not the name $name"
+sed -n 2p "$t/got" | grep -q '^---$' || fail "the file sent does not start with its frontmatter"
+grep -q '^title: "To the Mac"$' "$t/got" || fail "the file sent has no title"
+echo "9 ok: banners remote hands the history file to the Mac's socket and records it"
+
+# 9b. a socket nobody listens on: kept, exit 0, quiet
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$run/snotify/mac-gone.sock"
+out=$(remote --title "Nobody home" 2>&1) || fail "a post with no Mac listening exited non-zero"
+[[ -z $out ]] || fail "a post with no Mac listening printed: $out"
+[[ $(status_of "Nobody home") == "kept: no Mac connected" ]] || fail "the stale-socket status: $(status_of "Nobody home")"
+echo "9b ok: a stale socket is skipped, the post is kept and nothing is printed"
+
+# 9c. auto with no display goes to the Mac when one has put a socket here
+snotify config banners auto >/dev/null
+rm -f "$run/snotify/mac-gone.sock"
+listen "$run/snotify/mac-auto.sock" "$t/got-auto"
+remote --title "Auto to the Mac" || fail "an auto remote post exited $?"
+wait
+[[ $(status_of "Auto to the Mac") == "posted to auto" ]] || fail "auto with no display: $(status_of "Auto to the Mac")"
+echo "9c ok: auto with no display and a Mac's socket posts to the Mac"
+
+# 9d. what the Mac's catch-up asks: everything since a timestamp
+since=$(sed -n 's/^time: "\(.*\)"$/\1/p' "$(grep -l '^title: "To the Mac"$' "$hist"/*.md)")
+n=$(snotify history --since "$since" --paths | wc -l)
+[[ $n -ge 3 ]] || fail "--since $since listed $n, not the three remote posts"
+[[ -z $(snotify history --since 2999-01-01T00:00:00+00:00 --paths) ]] || fail "--since the future listed something"
+echo "9d ok: --since takes a timestamp, which the Mac's catch-up uses"

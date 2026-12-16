@@ -52,12 +52,12 @@ USAGE = """usage: snotify --title TITLE [--body BODY] [--subtitle TEXT] [--sound
               [--group KEY] [--on-click 'shell command']
               [--info-file PATH.md | --info-md 'markdown']
               [--from LABEL] [--icon GLYPH] [--color COLOR] [--meta KEY=VALUE]...
-       snotify history [QUERY...] [--since 7d|2026-10-01] [--limit N] [--json | --paths]
+       snotify history [QUERY...] [--since 7d|2026-10-01|2026-10-01T09:00:00+02:00] [--limit N] [--json | --paths]
        snotify show [QUERY...] [--snapshot OUT.png] [--dark]
                                            open the history window; --snapshot writes it to a PNG and exits,
                                            --dark in dark mode
        snotify config [KEY [VALUE]]         retention: DAYS|forever; duration: SECONDS; position: CORNER;
-                                           banners: auto|snotify|desktop; menubar: on|off
+                                           banners: auto|snotify|desktop|remote; menubar: on|off
        snotify icons [QUERY] [--png OUT.png [--color COLOR]]
                                            search the glyph names; --png renders the first match
        snotify --show-info PATH.md [--title TITLE] [--snapshot OUT.png]
@@ -112,7 +112,7 @@ def fail(message, code=1):
 
 DEFAULTS = {"retention": "90", "duration": "8", "position": "top-right", "banners": "auto", "menubar": "off"}
 POSITIONS = ("top-right", "top-left", "bottom-right", "bottom-left", "top-center")
-BANNERS = ("auto", "snotify", "desktop")
+BANNERS = ("auto", "snotify", "desktop", "remote")
 
 
 def config_read():
@@ -418,7 +418,8 @@ class Entry:
 
     @staticmethod
     def since(spec):
-        """7d, 36h, 90m, or a date 2026-10-01."""
+        """7d, 36h, 90m, a date 2026-10-01, or a timestamp 2026-10-01T09:00:00+02:00
+        (what the Mac's catch-up asks for: the newest post it already has)."""
         unit = spec[-1:]
         try:
             n = float(spec[:-1])
@@ -429,6 +430,10 @@ class Entry:
             pass
         try:
             return datetime.strptime(spec, "%Y-%m-%d").astimezone()
+        except ValueError:
+            pass
+        try:
+            return datetime.fromisoformat(spec).astimezone()
         except ValueError:
             return None
 
@@ -554,6 +559,18 @@ def sender_fields():
                      ("terminal.tmux_pane", "TMUX_PANE"), ("terminal.tmux", "TMUX"), ("terminal.ssh", "SSH_CONNECTION")):
         if env.get(var):
             out.append((key, env[var]))
+    # Where the pane sits, SESSION:WINDOW.PANE: a pane id is only good while
+    # the pane lives, and a click from another machine (docs/remote.md) opens
+    # the session even after the pane has gone.
+    if env.get("TMUX_PANE") and shutil.which("tmux"):
+        try:
+            at = subprocess.run(["tmux", "display", "-p", "-t", env["TMUX_PANE"],
+                                 "#{session_name}:#{window_index}.#{pane_index}"],
+                                capture_output=True, text=True, timeout=2).stdout.strip()
+            if at:
+                out.append(("terminal.tmux_at", at))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     return out
 
 
@@ -933,7 +950,10 @@ def bus_call(method, signature=None, args=(), timeout=10000):
 def daemon_call(method, signature=None, args=(), start=True):
     """A call to the daemon, starting one when none answers. Returns the reply
     tuple, or None when no daemon could be had (no display, no GTK)."""
-    from gi.repository import GLib
+    try:
+        from gi.repository import GLib
+    except ImportError:  # a server with python3 and nothing else
+        return None
     try:
         return bus_call(method, signature, args)
     except GLib.Error:
@@ -996,6 +1016,57 @@ def play_sound(name):
             return
 
 
+# MARK: - Remote: a Mac's Snotify on the other end of a socket (docs/remote.md)
+
+def remote_dir():
+    """Where each Mac's ssh -R puts its socket: one per Mac, mac-NAME.sock."""
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "snotify")
+
+
+def remote_sockets():
+    try:
+        names = sorted(n for n in os.listdir(remote_dir()) if n.startswith("mac-") and n.endswith(".sock"))
+    except OSError:
+        return []
+    return [os.path.join(remote_dir(), n) for n in names]
+
+
+def send_remote(e, timeout=1.0):
+    """Hand the entry to every Mac listening: the file's name, a newline, the
+    file as written; the Mac answers `ok` once it has written its copy.
+    Returns the Macs that answered. A stale socket, a refused connection or a
+    slow Mac is skipped without a word: the post is in the history either
+    way and the Mac copies what it missed when it next connects."""
+    data = (e.name + "\n").encode("utf-8") + e.render().encode("utf-8")
+    took = []
+    for path in remote_sockets():
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect(path)
+            s.sendall(data)
+            s.shutdown(socket.SHUT_WR)
+            if s.recv(16).startswith(b"ok"):
+                took.append(os.path.basename(path)[len("mac-"):-len(".sock")])
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return took
+
+
+def headless():
+    return not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY")
+
+
+def goes_remote():
+    """`remote`, or `auto` on a host with no display where a Mac has put a
+    socket: a server the person reaches over ssh, whose banners belong on the
+    Mac they sit at."""
+    setting = config_read()["banners"]
+    return setting == "remote" or (setting == "auto" and headless() and bool(remote_sockets()))
+
+
 def post(o):
     Entry.prune(retention_days())
     ident = o.group or str(uuid.uuid4()).upper()
@@ -1030,6 +1101,12 @@ def post(o):
                 old.set("outcome.replaced_by", e.name)
                 old.write()
                 break
+    if goes_remote():
+        took = send_remote(e)
+        e = Entry.load(e.path) or e
+        e.set("status", ("posted to " + ", ".join(took)) if took else "kept: no Mac connected")
+        e.write()
+        return
     reply = daemon_call("Post", "(sss)", (e.path, os.environ.get("PATH", ""), os.getcwd()))
     if reply is not None:
         status = reply[0]
@@ -1127,6 +1204,9 @@ def run_config(o):
                 notes["banners"] = st.get("reason")
             if config_get("menubar") == "on":
                 notes["menubar"] = st.get("tray", "")
+        if goes_remote():
+            macs = [os.path.basename(p)[len("mac-"):-len(".sock")] for p in remote_sockets()]
+            notes["banners"] = ("to the Mac: " + ", ".join(macs)) if macs else "no Mac connected, posts are kept"
         for k in DEFAULTS:
             line = "%s: %s" % (k, config_get(k))
             if notes.get(k):
