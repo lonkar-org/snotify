@@ -8,6 +8,20 @@ Homebrew formula; `just release X.Y.Z` cuts the next section from Unreleased.
 
 ### Added
 
+- Remote (docs/remote.md): a post on a Linux host shows on the Mac.
+  `snotify config remote add HOST` makes the resident Snotify keep an ssh
+  link to HOST and forward a socket into its `$XDG_RUNTIME_DIR/snotify`;
+  nothing on the Mac listens on a port. On the host `snotify config banners
+  remote`, or `auto` with no display, hands each post's history file over
+  the socket, and the Mac writes its copy with `remote.host` and posts the
+  banner. Posts made while the link was down are copied on reconnect without
+  banners. A remote post's click command never runs on the Mac. `--since`
+  takes a timestamp on both builds. `just test-remote HOST` runs it end to
+  end.
+- `snotify-claude` as a hook exits 0 whatever happens and logs to
+  `~/.local/state/snotify/claude.log`, so a Claude Code setup shared with a
+  host that lacks the app, jq or a Mac shows no hook error.
+
 - Snotify.app, a macOS app that posts a notification from the command line
   under its own name and icon, runs a shell command when the banner is clicked
   and shows Markdown behind an Info button. `--group` replaces an earlier

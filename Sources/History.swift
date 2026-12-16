@@ -210,7 +210,8 @@ struct HistoryEntry {
         }
     }
 
-    /// `7d`, `36h`, `90m`, or a date `2026-10-01`.
+    /// `7d`, `36h`, `90m`, a date `2026-10-01`, or a timestamp
+    /// `2026-10-01T09:00:00+02:00`, which a Mac's catch-up asks a host for.
     static func since(_ spec: String) -> Date? {
         if let n = Double(spec.dropLast()) {
             switch spec.last {
@@ -223,7 +224,7 @@ struct HistoryEntry {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: spec)
+        return f.date(from: spec) ?? iso.date(from: spec)
     }
 
     /// The entry as a dictionary for --json: the fields flat, then the body.

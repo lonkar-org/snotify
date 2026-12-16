@@ -55,16 +55,19 @@ hook ─ snotify-claude ─ snotify-app          Snotify (resident)
 2. `snotify` on the Debian host writes the history file as today, then for each
    `mac-*.sock` in that directory connects with a one second timeout and sends
    the file: its name, a newline, then the file as written. A refused or stale
-   socket is skipped without a word. The exit status is whatever it would
-   have been without the Mac.
+   socket is skipped without a word. The post's status says
+   `posted to NAME` or `kept: no Mac connected` and the exit status is 0
+   either way, since the post is kept.
 3. The Mac writes the file into its own history under the same name, adds
    `remote.host: debian` and `remote.received` and posts the banner with the
-   glyph, colour, sound, title and Info from it. `sender.host`,
+   glyph, colour, sound, title and Info from it, the host as its subtitle
+   when it has none of its own, and answers `ok`. `sender.host`,
    `terminal.tmux_pane` and `terminal.tmux` are already in the file.
 4. On every connect the Mac runs `ssh host snotify history --since T --paths`
-   with T the newest `remote.received` from that host, reads the files it
-   doesn't have by name and writes them in with `remote.catchup: "true"` and
-   no banner.
+   with T the `time` of the newest post already here from that host, the
+   last day on a first connect, gets the files back length-prefixed over the
+   same ssh and writes the ones it doesn't have with
+   `remote.catchup: "true"` and no banner.
 5. Outcomes recorded on the Mac (clicked, Info opened, dismissed) stay in the
    Mac's copy. The Debian host's copy never learns them.
    <!-- @Yogesh(decide): send outcomes back to the Debian host over the same connection, or is the Mac's copy the one that counts? -->
@@ -78,7 +81,8 @@ there's one parser and one format on the wire, the one already on disk.
   something is drawn so the Debian host needs `python3` and nothing from the
   desktop. `banners` gets a fourth value, `remote`: no card, no
   `notify-send`, the socket only. `auto` picks it when there's no
-  `WAYLAND_DISPLAY` and no notification server on the session bus.
+  `WAYLAND_DISPLAY` or `DISPLAY` and a Mac has put a socket in
+  `$XDG_RUNTIME_DIR/snotify`.
 - `snotify-claude` exits 1 when the event has no `session_id`
   (`bin/snotify-claude:65`). Under a hook that's an error on every prompt so
   as a hook it exits 0 whatever happens and logs to
@@ -135,8 +139,8 @@ Snotify runs it, brings the terminal app forward (`terminal.app` from the
 remote is the wrong one, so the Mac's own, from the attached client) and on a
 nonzero exit posts the one line as a quiet banner of its own and logs it. The
 Info button works as for a local post and the history window's Run click
-button runs the same call. Without tmux-companion installed a click opens
-Info.
+button runs the same call. Until then, and without tmux-companion, a click
+opens Info and the history window shows no Run button for a remote post.
 <!-- @Yogesh(decide): tmux-companion's `host goto` above is its session's proposal; build it as proposed? -->
 <!-- @Yogesh(check): which terminal app to bring forward on the Mac: the one hosting the most recent tmux client, or a `snotify config remote-terminal` setting? -->
 

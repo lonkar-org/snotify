@@ -106,3 +106,8 @@ changelog-section *args:
 # Date the changelog, set the version, commit, tag vVERSION and push; `--no-push`, `--dry-run`
 release version *args:
     {{scripts}}/release.sh {{version}} {{args}}
+
+# just test-remote compute2   (builds dist/ first with `just test-app`)
+# The remote link end to end: a throwaway resident links to HOST over ssh, a post there arrives here
+test-remote host app="dist/Snotify.app":
+    {{scripts}}/snotify-remote-test.sh {{host}} {{app}}

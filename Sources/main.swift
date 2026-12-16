@@ -29,11 +29,13 @@ usage: snotify --title TITLE [--body BODY] [--subtitle TEXT] [--sound NAME|defau
               [--group KEY] [--on-click 'shell command']
               [--info-file PATH.md | --info-md 'markdown']
               [--from LABEL] [--icon GLYPH] [--color COLOR] [--meta KEY=VALUE]...
-       snotify history [QUERY...] [--since 7d|2026-10-01] [--limit N] [--json | --paths]
+       snotify history [QUERY...] [--since 7d|2026-10-01|2026-10-01T09:00:00+02:00] [--limit N] [--json | --paths]
        snotify show [QUERY...] [--snapshot OUT.png] [--dark]
                                            open the history window; --snapshot writes it to a PNG and exits,
                                            --dark in dark mode
        snotify config [KEY [VALUE]]         menubar, dock, login: on|off; retention: DAYS|forever
+       snotify config remote [add|remove HOST]
+                                           show here the posts of a host reached by ssh (docs/remote.md)
        snotify icons [QUERY] [--png OUT.png [--color COLOR]]
                                            search the glyph names; --png renders the first match
        snotify --show-info PATH.md [--title TITLE] [--snapshot OUT.png]
@@ -79,6 +81,7 @@ struct Options {
     var paths = false
     var configKey: String?
     var configValue: String?
+    var configMore: [String] = []
     var png: String?
     var dark = false
 }
@@ -140,7 +143,9 @@ func parse(_ args: [String]) -> Options {
             if a.hasPrefix("-") { fail("unknown argument \(a)\n" + usage, code: 2) }
             switch o.mode {
             case .config:
-                if o.configKey == nil { o.configKey = a } else if o.configValue == nil { o.configValue = a } else { fail("config takes a key and a value, nothing more", code: 2) }
+                if o.configKey == nil { o.configKey = a } else if o.configValue == nil { o.configValue = a }
+                else if o.configKey == "remote" { o.configMore.append(a) }
+                else { fail("config takes a key and a value, nothing more", code: 2) }
             case .history, .show, .icons: o.query.append(a)
             default: fail("unexpected argument \(a)\n" + usage, code: 2)
             }
@@ -208,6 +213,8 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
     var infoWindow: InfoWindow?
     var historyWindow: HistoryWindow?
     var statusItem: StatusItem?
+    /// The ssh links to remote hosts, in the resident instance only.
+    var remoteHub: RemoteHub?
     var responded = false
     /// Launched to stay: by the LaunchAgent, or because an icon is on.
     var residentLaunch = false
@@ -285,11 +292,30 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
     func becomeResident(launched: Bool) {
         if launched { residentLaunch = true }
         applySettings()
-        IPC.observe(IPC.settings) { [weak self] _ in self?.applySettings() }
+        IPC.observe(IPC.settings) { [weak self] _ in
+            self?.applySettings()
+            self?.remoteHub?.reload()
+        }
         IPC.observe(IPC.show) { [weak self] n in
             self?.openHistory(query: n.userInfo?["query"] as? String)
         }
         HistoryEntry.prune(days: Config.retentionDays)
+        // Only the LaunchAgent's instance holds the links: a transient one
+        // for `snotify show` would drop them when its window closes.
+        if launched && remoteHub == nil {
+            remoteHub = RemoteHub { [weak self] e in self?.deliverRemote(e) }
+        }
+    }
+
+    func applicationWillTerminate(_ note: Notification) { remoteHub?.stopAll() }
+
+    /// A post handed in by a remote host: its banner, never its click command.
+    func deliverRemote(_ entry: HistoryEntry) {
+        banner(entry, remote: true) { err in
+            guard var e = HistoryEntry.load(entry.path) else { return }
+            e.set("status", err.map { "failed: " + $0 } ?? "posted")
+            e.write()
+        }
     }
 
     func applySettings() {
@@ -399,6 +425,13 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
 
     func runConfig(_ o: Options) {
         guard let key = o.configKey else { print(Config.describe()); return }
+        if key == "remote", let verb = o.configValue {
+            guard o.configMore.count == 1 else { fail("usage: snotify config remote [add|remove HOST]", code: 2) }
+            let (out, err) = Remote.configure(verb, o.configMore[0])
+            if let err = err { fail(err, code: verb == "add" || verb == "remove" ? 1 : 2) }
+            print(out)
+            return
+        }
         guard let value = o.configValue else {
             guard let v = Config.get(key) else { fail("unknown setting \(key); the settings are \(Config.keys.joined(separator: ", "))", code: 2) }
             print(v)
@@ -451,21 +484,37 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
             }
         }
 
+        banner(entry, remote: false) { err in
+            if let err = err {
+                var e = HistoryEntry.load(entry.path) ?? entry
+                e.set("status", "failed: " + err); e.write()
+                fail(err.hasPrefix("notifications are off") ? err + "; turn them on in System Settings > Notifications > Snotify" : "post: " + err,
+                     code: err.hasPrefix("notifications are off") || err.hasPrefix("authorization") ? 3 : 1)
+            }
+            var e = HistoryEntry.load(entry.path) ?? entry
+            e.set("status", "posted"); e.write()
+            // The request is with the notification daemon once add
+            // completes; a beat more lets the sound start cleanly.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { exit(0) }
+        }
+    }
+
+    /// The banner for a history entry, from its fields: what `post` wrote a
+    /// moment ago, or a file a remote host handed in. A remote entry's
+    /// on_click was written for the other machine and is left out, and its
+    /// subtitle names the host when it has none of its own. `done` gets nil
+    /// once the banner is with the notification daemon, else why not.
+    func banner(_ entry: HistoryEntry, remote: Bool, done: @escaping (String?) -> Void) {
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
-            if let error = error {
-                entry.set("status", "failed: " + error.localizedDescription); entry.write()
-                fail("authorization: \(error.localizedDescription)", code: 3)
-            }
-            if !granted {
-                entry.set("status", "failed: notifications are off for Snotify.app"); entry.write()
-                fail("notifications are off for Snotify.app; turn them on in System Settings > Notifications > Snotify", code: 3)
-            }
+            if let error = error { done("authorization: " + error.localizedDescription); return }
+            if !granted { done("notifications are off for Snotify.app"); return }
             let content = UNMutableNotificationContent()
-            content.title = o.title
-            content.body = o.body
-            if let s = o.subtitle { content.subtitle = s }
-            if let s = o.sound {
+            content.title = entry.title
+            content.body = entry["body"] ?? ""
+            if let s = entry["subtitle"], !s.isEmpty { content.subtitle = s }
+            else if remote, let h = entry["remote.host"] { content.subtitle = h }
+            if let s = entry["sound"] {
                 if s == "default" {
                     content.sound = .default
                 } else {
@@ -475,20 +524,24 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
                     content.sound = UNNotificationSound(named: UNNotificationSoundName(file))
                 }
             }
-            if let g = o.group { content.threadIdentifier = g }
+            if let g = entry["group"] { content.threadIdentifier = g }
             var info: [String: String] = [:]
-            if let c = o.onClick { info["command"] = c }
             info["history"] = entry.path
-            info["title"] = o.title
+            info["title"] = entry.title
+            if remote {
+                info["remote"] = entry["remote.host"] ?? ""
+            } else {
+                if let c = entry["on_click"] { info["command"] = c }
+                if let p = ProcessInfo.processInfo.environment["PATH"] { info["path"] = p }
+                if let d = ProcessInfo.processInfo.environment["PWD"] { info["cwd"] = d }
+            }
             if !entry.body.isEmpty {
                 info["info"] = entry.path
                 content.categoryIdentifier = infoCategory
             }
-            if let p = ProcessInfo.processInfo.environment["PATH"] { info["path"] = p }
-            if let d = ProcessInfo.processInfo.environment["PWD"] { info["cwd"] = d }
             content.userInfo = info
-            if let spec = o.icon, let icon = IconSpec(spec) {
-                let color = o.color.flatMap(parseColor) ?? .labelColor
+            if let spec = entry["icon"], let icon = IconSpec(spec) {
+                let color = entry["color"].flatMap(parseColor) ?? .labelColor
                 let dir = NSTemporaryDirectory() + "snotify-" + UUID().uuidString
                 try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
                 let png = dir + "/icon.png"
@@ -497,15 +550,9 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
                     content.attachments = [attachment]
                 }
             }
+            let id = entry.id.isEmpty ? UUID().uuidString : entry.id
             center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
-                if let error = error {
-                    entry.set("status", "failed: " + error.localizedDescription); entry.write()
-                    fail("post: \(error.localizedDescription)", code: 1)
-                }
-                entry.set("status", "posted"); entry.write()
-                // The request is with the notification daemon once add
-                // completes; a beat more lets the sound start cleanly.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { exit(0) }
+                done(error?.localizedDescription)
             }
         }
     }
@@ -572,7 +619,17 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
             }
         case UNNotificationDefaultActionIdentifier:
             record(info, "outcome.clicked")
-            runOnClick(info)
+            if info["remote"] != nil {
+                // Until tmux-companion has `host goto`, a remote post's click
+                // opens its Info, when it has any (docs/remote.md).
+                if let path = info["info"] as? String {
+                    let title = info["title"] as? String ?? response.notification.request.content.title
+                    DispatchQueue.main.async { self.openInfo(title: title, path: path, record: false) }
+                    return
+                }
+            } else {
+                runOnClick(info)
+            }
             finishIfTransient()
         case UNNotificationDismissActionIdentifier:
             record(info, "outcome.dismissed")

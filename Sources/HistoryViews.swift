@@ -506,7 +506,7 @@ final class DetailView: NSView {
         stack.addArrangedSubview(header(e))
         if let b = e["body"], !b.isEmpty { stack.addArrangedSubview(label(b, size: 14)) }
         stack.addArrangedSubview(outcomes(e))
-        if let c = e["on_click"], !c.isEmpty {
+        if let c = e["on_click"], !c.isEmpty, e["remote.host"] == nil {
             let run = NSButton(title: "Run", target: self, action: #selector(runClick))
             run.bezelStyle = .rounded
             run.controlSize = .small

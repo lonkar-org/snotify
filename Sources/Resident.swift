@@ -31,7 +31,7 @@ enum Config {
     }
     static var login: Bool { LoginAgent.installed }
 
-    static let keys = ["menubar", "dock", "login", "retention"]
+    static let keys = ["menubar", "dock", "login", "retention", "remote"]
 
     static func get(_ key: String) -> String? {
         switch key {
@@ -39,6 +39,7 @@ enum Config {
         case "dock": return dock ? "on" : "off"
         case "login": return login ? "on" : "off"
         case "retention": return retentionDays == 0 ? "forever" : "\(retentionDays)"
+        case "remote": return Remote.describe()
         default: return nil
         }
     }
@@ -63,6 +64,8 @@ enum Config {
         case "login":
             guard let b = onOff() else { return "login wants on or off, not \(value)" }
             if let err = b ? LoginAgent.install() : LoginAgent.remove() { return err }
+        case "remote":
+            return "remote takes add HOST or remove HOST"
         case "retention":
             if value == "forever" || value == "0" { retentionDays = 0 }
             else if let n = Int(value.hasSuffix("d") ? String(value.dropLast()) : value), n > 0 { retentionDays = n }

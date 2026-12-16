@@ -426,7 +426,8 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     }
 
     @objc func runClick() {
-        guard let e = current, let command = e["on_click"], !command.isEmpty else { return }
+        // A remote post's command was written for the machine it came from.
+        guard let e = current, e["remote.host"] == nil, let command = e["on_click"], !command.isEmpty else { return }
         // The banner's click had the caller's PATH; this one has ours, which is
         // launchd's, so the usual places go on it.
         var env = ProcessInfo.processInfo.environment
