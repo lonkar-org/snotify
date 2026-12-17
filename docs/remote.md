@@ -175,7 +175,8 @@ snotify config banners remote           # on the Debian host: the Mac only
 5. `terminal.tmux_at` on the remote and the `host goto` handoff, once
    tmux-companion has it.
 6. The guard in my macOS/Linux setup calling the Linux `snotify-claude`
-   instead of skipping.
+   instead of skipping. The guard needed no edit: it runs `snotify-claude`
+   wherever the file exists, and installing the Linux build puts it there.
 
 ## Open
 
