@@ -193,6 +193,9 @@ final class RemoteHub {
 
     func kick() { links.values.forEach { $0.startIfDown() } }
 
+    /// The menu's "reconnect" on a down host.
+    func reconnect(_ host: String) { links[host]?.startIfDown() }
+
     func stopAll() { links.values.forEach { $0.stop() } }
 
     /// The newest post already here from this host, as the host wrote its

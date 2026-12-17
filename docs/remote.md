@@ -103,7 +103,8 @@ there's one parser and one format on the wire, the one already on disk.
   the next `-R` to the same path fails unless `StreamLocalBindUnlink yes` is
   in its `sshd_config`. Without editing sshd, the Mac runs
   `ssh host rm -f REMOTE` before each connect.
-- The menu bar item shows each host as connected, connecting or down and
+- The menu bar item shows each host as connected, connecting or down, with
+  the reason as the tooltip, and clicking a down host reconnects it.
   `snotify config remote` lists them the same way.
 
 ### The click

@@ -204,6 +204,7 @@ final class StatusItem: NSObject, NSMenuDelegate {
             menu.addItem(mi)
         }
         menu.addItem(.separator())
+        if addHosts(to: menu) { menu.addItem(.separator()) }
         for (title, key, on) in [("Show in Dock", "dock", Config.dock), ("Show in Menu Bar", "menubar", Config.menubar), ("Launch at Login", "login", Config.login)] {
             let mi = NSMenuItem(title: title, action: #selector(Delegate.toggleSetting(_:)), keyEquivalent: "")
             mi.target = app
@@ -213,5 +214,39 @@ final class StatusItem: NSObject, NSMenuDelegate {
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Snotify", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    /// The remote hosts (docs/remote.md), each with a dot for its link:
+    /// green connected, orange connecting, red down. A down host's item
+    /// reconnects it, with the reason as its tooltip. The states are read
+    /// each time the menu opens, which is the only time they are shown.
+    private func addHosts(to menu: NSMenu) -> Bool {
+        let hosts = Remote.hosts
+        guard !hosts.isEmpty else { return false }
+        let header = NSMenuItem(title: "Hosts", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        for host in hosts {
+            let state = Remote.state(host)
+            let (word, color): (String, NSColor) = switch state {
+            case "connected": ("connected", .systemGreen)
+            case "connecting": ("connecting", .systemOrange)
+            case "not running": ("not running", .systemGray)
+            default: ("down", .systemRed)
+            }
+            // Only the resident instance holds the links; another has nothing to restart.
+            let down = (word == "down" || word == "not running") && app.remoteHub != nil
+            let mi = NSMenuItem(title: down ? "\(host)   \(word), click to reconnect" : "\(host)   \(word)",
+                                action: down ? #selector(Delegate.reconnectHost(_:)) : nil, keyEquivalent: "")
+            mi.target = app
+            mi.representedObject = host
+            if state.hasPrefix("down: ") { mi.toolTip = String(state.dropFirst(6)) }
+            let config = NSImage.SymbolConfiguration(paletteColors: [color])
+            mi.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: word)?
+                .withSymbolConfiguration(config)
+            mi.image?.size = NSSize(width: 8, height: 8)
+            menu.addItem(mi)
+        }
+        return true
     }
 }

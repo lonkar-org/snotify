@@ -360,6 +360,11 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
         historyWindow?.select(path: path)
     }
 
+    @objc func reconnectHost(_ sender: NSMenuItem) {
+        guard let host = sender.representedObject as? String else { return }
+        remoteHub?.reconnect(host)
+    }
+
     @objc func toggleSetting(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
         let on = sender.state == .on

@@ -15,7 +15,9 @@ Homebrew formula; `just release X.Y.Z` cuts the next section from Unreleased.
   remote`, or `auto` with no display, hands each post's history file over
   the socket, and the Mac writes its copy with `remote.host` and posts the
   banner. Posts made while the link was down are copied on reconnect without
-  banners. A remote post's click command never runs on the Mac. `--since`
+  banners. The menu bar lists each host as connected, connecting or down,
+  and clicking a down one reconnects it. A remote post's click command never
+  runs on the Mac. `--since`
   takes a timestamp on both builds. `just test-remote HOST` runs it end to
   end.
 - `snotify-claude` as a hook exits 0 whatever happens and logs to
