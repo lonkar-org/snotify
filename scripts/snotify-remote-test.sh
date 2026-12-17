@@ -12,7 +12,10 @@
 # which would write the LaunchAgent, and the post on HOST runs a copy of
 # linux/snotify-app with its own XDG_STATE_HOME and XDG_CONFIG_HOME. Its
 # XDG_RUNTIME_DIR is the real one, since that is where ssh -R puts the socket.
-# The catch-up on reconnect reads HOST's installed snotify and is not checked.
+# The exception is step 5: the catch-up on reconnect reads HOST's installed
+# snotify, so that step posts through it while no Mac is linked (one file in
+# HOST's real history, deleted at the end) and needs this branch installed
+# there (`just linux install --host HOST`).
 set -euo pipefail
 
 host=${1:-}
@@ -30,10 +33,12 @@ suite=org.lonkar.snotify.remote-test.$$
 export XDG_STATE_HOME=$t/state SNOTIFY_DEFAULTS_SUITE=$suite
 rdir=""
 pid=""
+kept=""
 cleanup() {
   if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   defaults delete "$suite" >/dev/null 2>&1 || true
   [[ -n $rdir ]] && ssh -o BatchMode=yes "$host" "rm -rf '$rdir'" >/dev/null 2>&1
+  [[ -n $kept ]] && ssh -o BatchMode=yes "$host" "rm -f '$kept'" >/dev/null 2>&1
   rm -rf "$t"
 }
 trap cleanup EXIT
@@ -85,4 +90,23 @@ if pgrep -f "ssh .*-R .*$t/state/snotify/remote/" >/dev/null; then
   fail "the ssh forward outlived the resident instance"
 fi
 echo "4 ok: SIGTERM stops the ssh forward with the app"
+
+# 5. a post made while no Mac is linked comes over on the next connect, quietly
+title5="Remote catch-up $$"
+kept=$(ssh -o BatchMode=yes "$host" "s=\$(command -v snotify || printf '%s' \"\$HOME/.local/bin/snotify\");
+  \"\$s\" --title '$title5' --body 'while the link was down' --from remote-test >/dev/null 2>&1 || true;
+  \"\$s\" history --since 10m --limit 0 --paths | while IFS= read -r p; do grep -l '^title: \"$title5\"\$' \"\$p\" || true; done")
+[[ -n $kept ]] || fail "$host kept no history file for the post made with no Mac linked"
+"$bin" --resident >"$t/resident.log" 2>&1 &
+pid=$!
+got=""
+for _ in $(seq 1 60); do
+  got=$(grep -l "^title: \"$title5\"$" "$hist"/*.md 2>/dev/null || true)
+  [[ -n $got ]] && break
+  sleep 0.5
+done
+[[ -n $got ]] || fail "the catch-up did not copy the post over: $(cat "$XDG_STATE_HOME/snotify/remote/$host.state" 2>/dev/null); $(tail -3 "$t/resident.log")"
+grep -q '^  catchup: "true"$' "$got" || fail "the copy is not marked remote.catchup"
+grep -q '^status: "kept: copied on reconnect"$' "$got" || fail "a catch-up copy got a banner: $(grep ^status "$got")"
+echo "5 ok: the post made while the link was down came over on reconnect, without a banner"
 echo "all ok"

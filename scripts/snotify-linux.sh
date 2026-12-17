@@ -129,7 +129,13 @@ case $cmd in
     ln -sfn "$dest/bin/snotify-claude" "$bindir/snotify-claude"
     ln -sfn "$dest/skills/notify" "$skill_link"
     printf '[D-BUS Service]\nName=org.lonkar.snotify\nExec=%s --daemon\n' "$dest/snotify-app" > "$service"
-    "$dest/snotify-app" --app-icon "$dest/snotify.png" >/dev/null
+    # A headless host (a server posting to a Mac over `banners remote`) has no
+    # python3-cairo, and the icon only matters to a desktop menu: skip it there.
+    if python3 -c 'import cairo' 2>/dev/null; then
+      "$dest/snotify-app" --app-icon "$dest/snotify.png" >/dev/null
+    else
+      echo "no python3-cairo: skipped the menu icon"
+    fi
     cat > "$desktop" <<EOF
 [Desktop Entry]
 Type=Application

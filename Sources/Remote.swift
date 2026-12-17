@@ -409,10 +409,16 @@ final class RemoteLink {
 
     private func catchUp() {
         // The host's own time format; a first connect takes the last day.
+        // A host on a build from before 2026-12 takes only whole days, so
+        // that is the fallback: a day or two too much, and this end skips the
+        // files it already has.
         let since = hub?.newest(from: host) ?? "1d"
         guard since.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "0123456789T:+-.Zd").contains($0) }) else { return }
+        let days = HistoryEntry.iso.date(from: since).map { Int(-$0.timeIntervalSinceNow / 86400) + 1 } ?? 1
         let script = "s=$(command -v snotify || printf '%s' \"$HOME/.local/bin/snotify\"); "
-            + "\"$s\" history --since \(since) --limit 0 --paths | while IFS= read -r p; do "
+            + "{ \"$s\" history --since \(since) --limit 0 --paths 2>/dev/null"
+            + " || \"$s\" history --since \(max(days, 1))d --limit 0 --paths; }"
+            + " | while IFS= read -r p; do "
             + "printf '%s %s\\n' \"$(wc -c < \"$p\" | tr -d ' ')\" \"${p##*/}\"; cat \"$p\"; done"
         let host = self.host
         queue.async { [weak self] in
