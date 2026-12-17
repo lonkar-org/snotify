@@ -247,7 +247,10 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
             exit(0)
         case .show:
             let q = o.query.joined(separator: " ")
-            if let other = IPC.otherInstance() {
+            // A snapshot renders here even with Snotify running: the running
+            // one would open its window and write no PNG, which failed
+            // `just test-app` whenever the installed app was open.
+            if o.snapshot == nil, let other = IPC.otherInstance() {
                 IPC.post(IPC.show, ["query": q])
                 other.activate(options: [])
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(0) }
