@@ -98,6 +98,20 @@ enum Remote {
         }
     }
 
+    /// A host's colour in the history: the same host gets the same colour in
+    /// every run, so posts from one machine read as one at a glance. FNV-1a
+    /// over the name, since Swift's hashValue is seeded per process. Six hues
+    /// that stay apart from each other: no red or pink, which the list uses
+    /// for a failed post, no green, the usual "done" icon, and no cyan or
+    /// mint, which teal is too close to (compute2 and compute3 came out teal
+    /// and cyan on the first try and read as one).
+    static func color(_ host: String) -> NSColor {
+        let palette: [NSColor] = [.systemBlue, .systemPurple, .systemOrange, .systemTeal, .systemBrown, .systemIndigo]
+        var h: UInt32 = 2166136261
+        for b in host.lowercased().utf8 { h = (h ^ UInt32(b)) &* 16777619 }
+        return palette[Int(h % UInt32(palette.count))]
+    }
+
     static func describe() -> String {
         hosts.isEmpty ? "none" : hosts.map { "\($0) (\(state($0)))" }.joined(separator: ", ")
     }

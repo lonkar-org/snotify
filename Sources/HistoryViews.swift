@@ -135,6 +135,15 @@ final class Pill: NSView {
         setAccessibilityLabel(text)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    /// The host a remote post came from, in that host's own colour.
+    static func host(_ host: String) -> Pill {
+        let p = Pill(symbol: "server.rack", text: host, tint: Remote.color(host))
+        p.toolTip = "from " + host
+        p.setAccessibilityLabel("from host " + host)
+        return p
+    }
+
     private var tint = NSColor.secondaryLabelColor
     override func draw(_ dirty: NSRect) {
         tint.withAlphaComponent(0.13).setFill()
@@ -304,6 +313,7 @@ final class EntryRowView: NSTableCellView {
         if e["outcome.replaced_by"] != nil { symbols.append(("arrow.triangle.2.circlepath", .tertiaryLabelColor, "replaced by a later post")) }
         if e["outcome.dismissed"] != nil { symbols.append(("xmark.circle", .tertiaryLabelColor, "dismissed")) }
         if e.failed { symbols.append(("exclamationmark.triangle.fill", .systemRed, "failed")) }
+        if let host = e["remote.host"] { marks.addArrangedSubview(Pill.host(host)) }
         for (name, tint, desc) in symbols {
             let iv = NSImageView(image: NSImage(systemSymbolName: name, accessibilityDescription: desc)?
                 .withSymbolConfiguration(.init(pointSize: 10, weight: .medium)) ?? NSImage())
@@ -312,7 +322,7 @@ final class EntryRowView: NSTableCellView {
             marks.addArrangedSubview(iv)
         }
         recolor()
-        setAccessibilityLabel([e.sender, title.stringValue, body, time.stringValue].filter { !$0.isEmpty }.joined(separator: ", "))
+        setAccessibilityLabel([e.sender, e["remote.host"].map { "from " + $0 }, title.stringValue, body, time.stringValue].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", "))
     }
 
     override var backgroundStyle: NSView.BackgroundStyle { didSet { recolor() } }
@@ -555,6 +565,7 @@ final class DetailView: NSView {
         if let s = e["subtitle"], !s.isEmpty { meta = s + "\n" + meta }
         let sub = label(meta, size: 12, color: .secondaryLabelColor)
         let column = NSStackView(views: [title, sub])
+        if let host = e["remote.host"] { column.addArrangedSubview(Pill.host(host)) }
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 4
